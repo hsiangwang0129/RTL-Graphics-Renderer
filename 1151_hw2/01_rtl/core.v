@@ -40,6 +40,7 @@ module core (
     localparam WRITE_X    = 5'd15;
     localparam WRITE_Y    = 5'd16;
     localparam WRITE_DONE = 5'd18;
+    localparam NEXT_VERTEX = 5'd19;
 
     // ===== Constants =====
     localparam [31:0] FP_ONE = 32'h3F800000;    // Homogeneous coordinate w = 1
@@ -108,6 +109,10 @@ module core (
 
     reg [31:0] screen_x;
     reg [31:0] screen_y;
+
+    // ===== process all vertices
+    reg [15:0] vertex_idx;
+    reg [19:0] vertex_base;
 
     //datapath
     assign q[0] = vertex_x;
@@ -409,16 +414,22 @@ module core (
         ndc_z <= 32'd0;
         screen_x <= 32'd0;
         screen_y <= 32'd0;
+        vertex_idx  <= 16'd0;
+        vertex_base <= 20'd0;
         end else begin
             case (state)
                 WAIT_MATRIX: begin
-                    if (matrix_done)
-                        state <= READ_X_ADDR;
+                    if (matrix_done) begin
+                        if (nvertex == 16'd0)
+                            state <= HOLD;
+                        else
+                            state <= READ_X_ADDR;
+                    end
                 end
 
                 // Issue read request
                 READ_X_ADDR: begin
-                    addrv <= 20'd0;
+                    addrv <= vertex_base;
                     wev   <= 1'b0;
                     state <= READ_X_WAIT;
                 end
@@ -435,7 +446,7 @@ module core (
                 end
 
                 READ_Y_ADDR: begin
-                    addrv <= 20'd1;
+                    addrv <= vertex_base + 20'd1;
                     wev   <= 1'b0;
                     state <= READ_Y_WAIT;
                 end
@@ -450,7 +461,7 @@ module core (
                 end
 
                 READ_Z_ADDR: begin
-                    addrv <= 20'd2;
+                    addrv <= vertex_base + 20'd2;
                     wev   <= 1'b0;
                     state <= READ_Z_WAIT;
                 end
@@ -494,23 +505,33 @@ module core (
                 end
 
                 WRITE_X: begin
-                        addrv  <= 20'd0;
+                        addrv  <= vertex_base;
                         wdatav <= screen_x;
                         wev    <= 1'b1;
                         state  <= WRITE_Y;
                     end
 
                 WRITE_Y: begin
-                        addrv  <= 20'd1;
+                        addrv  <= vertex_base + 20'd1;
                         wdatav <= screen_y;
                         wev    <= 1'b1;
                         state  <= WRITE_DONE;
                     end
 
                 WRITE_DONE: begin
-                    // SRAM commits the preceding y write on this edge.
+                    // SRAM commits screen_y on this edge; slot base+2 is unused.
                     wev   <= 1'b0;
-                    state <= HOLD;
+                    state <= NEXT_VERTEX;
+                end
+
+                NEXT_VERTEX: begin
+                    if (vertex_idx == nvertex - 16'd1) begin
+                        state <= HOLD;
+                    end else begin
+                        vertex_idx  <= vertex_idx + 16'd1;
+                        vertex_base <= vertex_base + 20'd3;
+                        state       <= READ_X_ADDR;
+                    end
                 end
                 
                 HOLD: begin

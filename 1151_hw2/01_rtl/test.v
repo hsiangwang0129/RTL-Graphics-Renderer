@@ -48,7 +48,12 @@ module test;
     integer first_mismatch;
     integer render_cycles;
 
-    reg [31:0] original_vertex [0:2];
+    // Testbench-only snapshots and independent expected screen coordinates.
+    localparam MAX_VERTICES = 65535;
+    reg [31:0] original_vertex [0:3*MAX_VERTICES-1];
+    reg [31:0] expected_screen_x [0:MAX_VERTICES-1];
+    reg [31:0] expected_screen_y [0:MAX_VERTICES-1];
+    reg check_vertices;
     integer vertex_write_count;
 
     core dut (
@@ -103,8 +108,16 @@ module test;
 
     // Count writes on the same edge on which the vertex SRAM consumes them.
     always @(posedge clk) begin
-        if ((rstn === 1'b1) && (wev === 1'b1))
+        if ((rstn === 1'b1) && (wev === 1'b1)) begin
+            // Internal storage contract: screen x/y at 3*i and 3*i+1.
+            // This layout is our design choice, not an assignment output requirement.
+            if (check_vertices &&
+                (addrv !== 3*(vertex_write_count/2) + vertex_write_count%2))
+                $fatal(1, "FAIL: vertex write #%0d expected addr=%0d actual=%0d",
+                    vertex_write_count,
+                    3*(vertex_write_count/2) + vertex_write_count%2, addrv);
             vertex_write_count = vertex_write_count + 1;
+        end
     end
 
     task select_pattern;
@@ -225,9 +238,10 @@ module test;
         tb_owns_frame_port = 1'b1;
 
         vertex_write_count = 0;
+        check_vertices = $test$plusargs("CHECK_VERTICES");
         select_pattern;
         $readmemh(vertex_file, vertex_mem.mem);
-        for (integer k = 0; k < 3; k = k + 1)
+        for (integer k = 0; k < 3 * nvertex; k = k + 1)
             original_vertex[k] = vertex_mem.mem[k];
         $readmemh(index_file,  index_mem.mem);
         $readmemh(matrix_file, matrix_words);
@@ -238,182 +252,227 @@ module test;
 
         clear_frame_memory;
         drive_matrix_stream;
-        wait_for_finish_and_check;
-        
+        if (check_vertices)
+            wait_for_vertices_and_check;
+        else
+            wait_for_finish_and_check;
+
         $finish;
     end
 
-    initial begin : check_first_vertex
-        // 任一條件先發生，就結束另一條等待流程。
-        fork : wait_or_timeout
-            begin
-                wait (rstn === 1'b1);
-                wait (dut.state === dut.HOLD);
+    // These functions are testbench reference arithmetic, not synthesizable RTL.
+    // Each shortreal assignment rounds one operation to FP32. Do not use the
+    // DUT's DW modules to calculate their own expected answers.
+    function automatic [31:0] ref_mul(input [31:0] a, input [31:0] b);
+        shortreal result;
+        begin
+            result = $bitstoshortreal(a) * $bitstoshortreal(b);
+            ref_mul = $shortrealtobits(result);
+        end
+    endfunction
+
+    function automatic [31:0] ref_add(input [31:0] a, input [31:0] b);
+        shortreal result;
+        begin
+            result = $bitstoshortreal(a) + $bitstoshortreal(b);
+            ref_add = $shortrealtobits(result);
+        end
+    endfunction
+
+    function automatic [31:0] ref_sub(input [31:0] a, input [31:0] b);
+        shortreal result;
+        begin
+            result = $bitstoshortreal(a) - $bitstoshortreal(b);
+            ref_sub = $shortrealtobits(result);
+        end
+    endfunction
+
+    function automatic [31:0] ref_div(input [31:0] a, input [31:0] b);
+        shortreal result;
+        begin
+            result = $bitstoshortreal(a) / $bitstoshortreal(b);
+            ref_div = $shortrealtobits(result);
+        end
+    endfunction
+
+    function automatic [31:0] ref_uint(input integer unsigned value);
+        shortreal result;
+        begin
+            result = value;
+            ref_uint = $shortrealtobits(result);
+        end
+    endfunction
+
+    function automatic [31:0] ref_dot4(
+        input [31:0] a0, a1, a2, a3,
+        input [31:0] b0, b1, b2, b3
+    );
+        reg [31:0] p0, p1, p2, p3;
+        begin
+            p0 = ref_mul(a0, b0);
+            p1 = ref_mul(a1, b1);
+            p2 = ref_mul(a2, b2);
+            p3 = ref_mul(a3, b3);
+            // Same documented association as fp_dot4: (p0+p1)+(p2+p3).
+            ref_dot4 = ref_add(ref_add(p0, p1), ref_add(p2, p3));
+        end
+    endfunction
+
+    task automatic check_word(
+        input integer idx,
+        input string name,
+        input [31:0] actual,
+        input [31:0] expected
+    );
+        begin
+            if (actual !== expected)
+                $fatal(1, "FAIL: vertex=%0d %s expected=%h actual=%h",
+                    idx, name, expected, actual);
+        end
+    endtask
+
+    // Called at the falling edge in NEXT_VERTEX: both screen writes have committed,
+    // and the index/base and intermediate registers still belong to this vertex.
+    task automatic check_vertex(input integer idx);
+        reg [31:0] v [0:3];
+        reg [31:0] c [0:3];
+        reg [31:0] nx, ny, nz, ox, oy, hx, hy, sx, sy;
+        integer base;
+        integer row;
+        begin
+            base = 3 * idx;
+            if ((dut.vertex_idx !== idx) || (dut.vertex_base !== base))
+                $fatal(1, "FAIL: expected vertex=%0d base=%0d, actual idx=%0d base=%0d",
+                    idx, base, dut.vertex_idx, dut.vertex_base);
+
+            check_word(idx, "raw x", dut.vertex_x, original_vertex[base]);
+            check_word(idx, "raw y", dut.vertex_y, original_vertex[base+1]);
+            check_word(idx, "raw z", dut.vertex_z, original_vertex[base+2]);
+
+            for (row = 0; row < 4; row = row + 1)
+                v[row] = ref_dot4(
+                    matrix_words[4*row], matrix_words[4*row+1],
+                    matrix_words[4*row+2], matrix_words[4*row+3],
+                    original_vertex[base], original_vertex[base+1],
+                    original_vertex[base+2], 32'h3F800000);
+
+            check_word(idx, "view_x", dut.view_x, v[0]);
+            check_word(idx, "view_y", dut.view_y, v[1]);
+            check_word(idx, "view_z", dut.view_z, v[2]);
+            check_word(idx, "view_w", dut.view_w, v[3]);
+
+            for (row = 0; row < 4; row = row + 1)
+                c[row] = ref_dot4(
+                    matrix_words[16+4*row], matrix_words[17+4*row],
+                    matrix_words[18+4*row], matrix_words[19+4*row],
+                    v[0], v[1], v[2], v[3]);
+
+            check_word(idx, "clip_x", dut.clip_x, c[0]);
+            check_word(idx, "clip_y", dut.clip_y, c[1]);
+            check_word(idx, "clip_z", dut.clip_z, c[2]);
+            check_word(idx, "clip_w", dut.clip_w, c[3]);
+
+            if (c[3][30:0] == 31'd0)
+                $fatal(1, "FAIL: reference clip_w is zero at vertex=%0d", idx);
+            nx = ref_div(c[0], c[3]);
+            ny = ref_div(c[1], c[3]);
+            nz = ref_div(c[2], c[3]);
+            check_word(idx, "ndc_x", dut.ndc_x, nx);
+            check_word(idx, "ndc_y", dut.ndc_y, ny);
+            check_word(idx, "ndc_z", dut.ndc_z, nz);
+
+            ox = ref_add(nx, 32'h3F800000);
+            oy = ref_sub(32'h3F800000, ny);
+            hx = ref_mul(ox, 32'h3F000000);
+            hy = ref_mul(oy, 32'h3F000000);
+            sx = ref_mul(hx, ref_uint(width));
+            sy = ref_mul(hy, ref_uint(height));
+            expected_screen_x[idx] = sx;
+            expected_screen_y[idx] = sy;
+            check_word(idx, "width_fp", dut.width_fp, ref_uint(width));
+            check_word(idx, "height_fp", dut.height_fp, ref_uint(height));
+            check_word(idx, "x_offset", dut.x_offset, ox);
+            check_word(idx, "y_offset", dut.y_offset, oy);
+            check_word(idx, "x_half", dut.x_half, hx);
+            check_word(idx, "y_half", dut.y_half, hy);
+            check_word(idx, "screen_x", dut.screen_x, sx);
+            check_word(idx, "screen_y", dut.screen_y, sy);
+            check_word(idx, "SRAM x", vertex_mem.mem[base], sx);
+            check_word(idx, "SRAM y", vertex_mem.mem[base+1], sy);
+            // A no-stray-write check for unused storage, not a z-transform check.
+            // Transformed z values are independently checked above.
+            check_word(idx, "unused vertex slot unchanged", vertex_mem.mem[base+2],
+                original_vertex[base+2]);
+
+            if ((wev !== 1'b0) || (vertex_write_count !== 2*(idx+1)))
+                $fatal(1, "FAIL: vertex=%0d expected writes=%0d actual=%0d wev=%b",
+                    idx, 2*(idx+1), vertex_write_count, wev);
+        end
+    endtask
+
+    task wait_for_vertices_and_check;
+        integer checked_vertices;
+        integer vertex_cycles;
+        integer cycle_limit;
+        integer j;
+        begin
+            checked_vertices = 0;
+            vertex_cycles = 0;
+            // Starts after matrix transmission, so frame initialization is excluded.
+            cycle_limit = 32 * nvertex + 100;
+            $display("Checking all %0d vertices (not the final frame)", nvertex);
+
+            while ((dut.state !== dut.HOLD) && (vertex_cycles < cycle_limit)) begin
                 @(negedge clk);
+                vertex_cycles = vertex_cycles + 1;
+                if (dut.state === dut.NEXT_VERTEX) begin
+                    if (checked_vertices >= nvertex)
+                        $fatal(1, "FAIL: processed more vertices than nvertex");
+                    check_vertex(checked_vertices);
+                    if ((checked_vertices == 0) ||
+                        (checked_vertices == nvertex-1) ||
+                        ((checked_vertices+1) % 1000 == 0))
+                        $display("Checked vertex %0d/%0d: screen_x=%h screen_y=%h",
+                            checked_vertices+1, nvertex,
+                            dut.screen_x, dut.screen_y);
+                    checked_vertices = checked_vertices + 1;
+                end
             end
 
-            begin
-                // 足以涵蓋目前 TB 的背景初始化與矩陣傳送。
-                repeat (70000) @(negedge clk);
-                $fatal(1, "FAIL: did not reach HOLD");
+            if (dut.state !== dut.HOLD)
+                $fatal(1, "FAIL: vertex stage timed out after %0d cycles", vertex_cycles);
+            if ((checked_vertices !== nvertex) || (vertex_write_count !== 2*nvertex))
+                $fatal(1, "FAIL: checked=%0d expected=%0d writes=%0d expected_writes=%0d",
+                    checked_vertices, nvertex, vertex_write_count, 2*nvertex);
+            if (nvertex != 0) begin
+                if ((dut.vertex_idx !== nvertex-1) ||
+                    (dut.vertex_base !== 3*(nvertex-1)))
+                    $fatal(1, "FAIL: incorrect final vertex index/base");
             end
-        join_any
-        disable wait_or_timeout;
 
-        for (integer j = 0; j < 32; j = j + 1) begin
-            if (dut.matrix_buf[j] !== matrix_words[j])
-                $fatal(1, "FAIL: matrix_buf[%0d] mismatch", j);
+            for (j = 0; j < 32; j = j + 1)
+                check_word(-1, $sformatf("matrix_buf[%0d]", j),
+                    dut.matrix_buf[j], matrix_words[j]);
+
+            // Ensure HOLD remains stable and no further SRAM writes occur.
+            repeat (2) begin
+                @(negedge clk);
+                if ((dut.state !== dut.HOLD) || (wev !== 1'b0) ||
+                    (vertex_write_count !== 2*nvertex))
+                    $fatal(1, "FAIL: unstable HOLD or repeated vertex write");
+            end
+
+            // Recheck all saved results: later vertices must not clobber earlier ones.
+            for (j = 0; j < nvertex; j = j + 1) begin
+                check_word(j, "final SRAM x", vertex_mem.mem[3*j], expected_screen_x[j]);
+                check_word(j, "final SRAM y", vertex_mem.mem[3*j+1], expected_screen_y[j]);
+                check_word(j, "final unused vertex slot unchanged", vertex_mem.mem[3*j+2], original_vertex[3*j+2]);
+            end
+
+            $display("PASS: all vertex transformations and SRAM writeback");
+            $display("vertices=%0d writes=%0d cycles=%0d final_idx=%0d final_base=%0d",
+                checked_vertices, vertex_write_count, vertex_cycles,
+                dut.vertex_idx, dut.vertex_base);
         end
-
-        // SRAM addresses 0 and 1 now contain screen coordinates.
-        // Compare the raw vertex registers against the saved input instead.
-        if (dut.vertex_x !== original_vertex[0])
-            $fatal(1, "FAIL: vertex_x mismatch");
-
-        if (dut.vertex_y !== original_vertex[1])
-            $fatal(1, "FAIL: vertex_y mismatch");
-
-        if (dut.vertex_z !== original_vertex[2])
-            $fatal(1, "FAIL: vertex_z mismatch");
-
-
-        $display("PASS: matrix reception and first vertex read");
-        $display("vertex bits: x=%h y=%h z=%h",
-                dut.vertex_x, dut.vertex_y, dut.vertex_z);
-
-        // 下面的 view / clip / NDC 預期值只適用於 p1 第一個頂點。
-        if (pattern != "p1")
-            $fatal(1, "This first-vertex transformation check supports p1 only");
-
-        if (dut.view_x !== 32'h3FC00000)
-            $fatal(1, "FAIL: view_x expected=3fc00000 actual=%h",
-                dut.view_x);
-
-        if (dut.view_y !== 32'h3DBE26F0)
-            $fatal(1, "FAIL: view_y expected=3dbe26f0 actual=%h",
-                dut.view_y);
-
-        if (dut.view_z !== 32'hC12BBB26)
-            $fatal(1, "FAIL: view_z expected=c12bbb26 actual=%h",
-                dut.view_z);
-
-        if (dut.view_w !== 32'h3F800000)
-            $fatal(1, "FAIL: view_w expected=3f800000 actual=%h",
-                dut.view_w);
-
-        $display("PASS: first vertex view transformation");
-        $display("view: x=%h y=%h z=%h w=%h",
-                dut.view_x, dut.view_y, dut.view_z, dut.view_w);
-
-        // 獨立 FP32 參考值：各乘法與加法逐步捨入，使用 fp_dot4 的樹狀加總順序。
-        // 檢查 PROJ_CAPTURE 存下的暫存器，確認投影運算與結果擷取皆正確。
-        if (dut.clip_x !== 32'h4067C3B6)
-            $fatal(1, "FAIL: clip_x expected=4067c3b6 actual=%h",
-                dut.clip_x);
-
-        if (dut.clip_y !== 32'h3E6588AC)
-            $fatal(1, "FAIL: clip_y expected=3e6588ac actual=%h",
-                dut.clip_y);
-
-        if (dut.clip_z !== 32'h4128DF25)
-            $fatal(1, "FAIL: clip_z expected=4128df25 actual=%h",
-                dut.clip_z);
-
-        if (dut.clip_w !== 32'h412BBB26)
-            $fatal(1, "FAIL: clip_w expected=412bbb26 actual=%h",
-                dut.clip_w);
-
-        $display("PASS: first vertex projection transformation");
-        $display("clip: x=%h y=%h z=%h w=%h",
-                dut.clip_x, dut.clip_y, dut.clip_z, dut.clip_w);
-
-        // 透視除法：對各 clip 分量除以 clip_w，結果捨入為 FP32。
-        // 在 HOLD 後檢查 NDC_CAPTURE 實際存下的結果。
-        if (dut.ndc_x !== 32'h3EACBEFB)
-            $fatal(1, "FAIL: ndc_x expected=3eacbefb actual=%h",
-                dut.ndc_x);
-
-        if (dut.ndc_y !== 32'h3CAB155B)
-            $fatal(1, "FAIL: ndc_y expected=3cab155b actual=%h",
-                dut.ndc_y);
-
-        if (dut.ndc_z !== 32'h3F7BBCCD)
-            $fatal(1, "FAIL: ndc_z expected=3f7bbccd actual=%h",
-                dut.ndc_z);
-
-        $display("PASS: first vertex perspective division");
-        $display("ndc: x=%h y=%h z=%h",
-                dut.ndc_x, dut.ndc_y, dut.ndc_z);
-
-        // 此檢查配合目前限定 p1 的階段測試。
-        if (dut.width_fp !== 32'h43200000)
-            $fatal(1, "FAIL: width_fp expected=43200000 actual=%h",
-                dut.width_fp);
-
-        if (dut.height_fp !== 32'h43200000)
-            $fatal(1, "FAIL: height_fp expected=43200000 actual=%h",
-                dut.height_fp);
-
-        $display("PASS: frame dimensions converted to FP32");
-
-        if (dut.x_offset !== 32'h3FAB2FBF)
-            $fatal(1, "FAIL: x_offset expected=3fab2fbf actual=%h",
-                dut.x_offset);
-
-        if (dut.y_offset !== 32'h3F7AA755)
-            $fatal(1, "FAIL: y_offset expected=3f7aa755 actual=%h",
-                dut.y_offset);
-
-        $display("PASS: screen coordinate offsets");
-
-        if (dut.screen_x !== 32'h42D5FBAF)
-            $fatal(1, "FAIL: screen_x expected=42d5fbaf actual=%h",
-                dut.screen_x);
-
-        if (dut.screen_y !== 32'h429CA895)
-            $fatal(1, "FAIL: screen_y expected=429ca895 actual=%h",
-                dut.screen_y);
-
-        $display("PASS: first vertex screen transformation");
-        $display("screen: x=%h y=%h", dut.screen_x, dut.screen_y);
-
-        // Check committed SRAM contents, rather than only the output bus.
-        if (vertex_mem.mem[0] !== 32'h42D5FBAF)
-            $fatal(1, "FAIL: vertex SRAM[0] expected=42d5fbaf actual=%h",
-                vertex_mem.mem[0]);
-
-        if (vertex_mem.mem[1] !== 32'h429CA895)
-            $fatal(1, "FAIL: vertex SRAM[1] expected=429ca895 actual=%h",
-                vertex_mem.mem[1]);
-
-        if (vertex_mem.mem[2] !== original_vertex[2])
-            $fatal(1, "FAIL: vertex SRAM[2] changed expected=%h actual=%h",
-                original_vertex[2], vertex_mem.mem[2]);
-
-        if (vertex_write_count !== 2)
-            $fatal(1, "FAIL: expected exactly 2 vertex writes, actual=%0d",
-                vertex_write_count);
-
-        if (wev !== 1'b0)
-            $fatal(1, "FAIL: wev must be 0 after writeback, actual=%b", wev);
-
-        // Observe two more write edges to catch a repeated write or HOLD exit.
-        repeat (2) begin
-            @(negedge clk);
-            if ((dut.state !== dut.HOLD) || (wev !== 1'b0) ||
-                (vertex_write_count !== 2))
-                $fatal(1, "FAIL: unstable HOLD or repeated vertex write");
-            if ((vertex_mem.mem[0] !== 32'h42D5FBAF) ||
-                (vertex_mem.mem[1] !== 32'h429CA895) ||
-                (vertex_mem.mem[2] !== original_vertex[2]))
-                $fatal(1, "FAIL: vertex SRAM changed after writeback");
-        end
-
-        $display("PASS: first vertex SRAM writeback (2 writes, original z preserved)");
-        $display("vertex SRAM: [0]=%h [1]=%h [2]=%h",
-                vertex_mem.mem[0], vertex_mem.mem[1], vertex_mem.mem[2]);
-        
-        $finish;
-
-    end
+    endtask
 endmodule
