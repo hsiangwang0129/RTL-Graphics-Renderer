@@ -5,3 +5,5 @@ core.v
 
 fp_dot4.v
 
+-y /usr/cad/synopsys/synthesis/cur/dw/sim_ver
++libext+.v
