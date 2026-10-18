@@ -48,11 +48,14 @@ module core (
 
     // ===== FSM state register =====
     reg [4:0] state;
+    reg [4:0] next_state;
 
     // ===== Matrix capture (streaming input from `matrix` port) =====
     reg [31:0] matrix_buf [0:31];
     reg [4:0]  matrix_count;
+    reg [4:0]  next_matrix_count;
     reg        matrix_done;
+    integer matrix_reset_idx;
 
     // ===== Stage 1: raw vertex read-back (from vertex memory) =====
     reg  [31:0] vertex_x;
@@ -363,188 +366,188 @@ module core (
         .status(screen_y_status)
     );
 
-    // data path register
-    always @(posedge clk or negedge rstn) begin
-        if(!rstn) begin
-            matrix_count <= 5'd0;
-            matrix_done <= 1'b0;
-            // temp remain
-            // for (int i = 0; i < 32; i = i + 1) begin
-            //     matrix_buf[i] <= 32'd0;
-            // end
-        end else if(valid && !matrix_done) begin
-            matrix_buf[matrix_count] <= matrix;
-
-            
-            if(matrix_count == 5'd31) begin
-                matrix_count <= 5'd0;
-                matrix_done <= 1'b1;
-            end else begin
-                matrix_count <= matrix_count + 5'd1;
-            end
+    // ===== Matrix counter: combinational next value and clocked register =====
+    always @(*) begin
+        next_matrix_count = matrix_count;
+        if (valid && !matrix_done) begin
+            if (matrix_count == 5'd31)
+                next_matrix_count = 5'd0;
+            else
+                next_matrix_count = matrix_count + 5'd1;
         end
     end
 
     always @(posedge clk or negedge rstn) begin
-    if (!rstn) begin
-        state    <= WAIT_MATRIX;
-        addrv    <= 20'd0;
-        wev      <= 1'b0;
-        vertex_x <= 32'd0;
-        vertex_y <= 32'd0;
-        vertex_z <= 32'd0;
-        finish <= 1'b0;
-        wdatav <= 32'd0;
-        addri  <= 20'd0;
-        wei    <= 1'b0;
-        wdatai <= 32'd0;
-        addrf  <= 20'd0;
-        wef    <= 1'b0;
-        wdataf <= 32'd0;
-        view_x <= 32'd0;
-        view_y <= 32'd0;
-        view_z <= 32'd0;
-        view_w <= 32'd0;
-        clip_x <= 32'd0;
-        clip_y <= 32'd0;
-        clip_z <= 32'd0;
-        clip_w <= 32'd0;
-        ndc_x <= 32'd0;
-        ndc_y <= 32'd0;
-        ndc_z <= 32'd0;
-        screen_x <= 32'd0;
-        screen_y <= 32'd0;
-        vertex_idx  <= 16'd0;
-        vertex_base <= 20'd0;
-        end else begin
-            case (state)
-                WAIT_MATRIX: begin
-                    if (matrix_done) begin
-                        if (nvertex == 16'd0)
-                            state <= HOLD;
-                        else
-                            state <= READ_X_ADDR;
-                    end
-                end
+        if (!rstn)
+            matrix_count <= 5'd0;
+        else
+            matrix_count <= next_matrix_count;
+    end
 
-                // Issue read request
+    // Reset all matrix registers so rstn is not inferred as their data enable.
+    always @(posedge clk or negedge rstn) begin
+        if (!rstn) begin
+            matrix_done <= 1'b0;
+            for (matrix_reset_idx = 0; matrix_reset_idx < 32;
+                 matrix_reset_idx = matrix_reset_idx + 1)
+                matrix_buf[matrix_reset_idx] <= 32'd0;
+        end else if (valid && !matrix_done) begin
+            matrix_buf[matrix_count] <= matrix;
+            if (matrix_count == 5'd31)
+                matrix_done <= 1'b1;
+        end
+    end
+
+    // ===== FSM next-state logic: no storage and no clocked assignments =====
+    always @(*) begin
+        next_state = WAIT_MATRIX;
+        case (state)
+            WAIT_MATRIX: begin
+                next_state = WAIT_MATRIX;
+                if (matrix_done) begin
+                    if (nvertex == 16'd0)
+                        next_state = HOLD;
+                    else
+                        next_state = READ_X_ADDR;
+                end
+            end
+            READ_X_ADDR:    next_state = READ_X_WAIT;
+            READ_X_WAIT:    next_state = READ_X_CAPTURE;
+            READ_X_CAPTURE: next_state = READ_Y_ADDR;
+            READ_Y_ADDR:    next_state = READ_Y_WAIT;
+            READ_Y_WAIT:    next_state = READ_Y_CAPTURE;
+            READ_Y_CAPTURE: next_state = READ_Z_ADDR;
+            READ_Z_ADDR:    next_state = READ_Z_WAIT;
+            READ_Z_WAIT:    next_state = READ_Z_CAPTURE;
+            READ_Z_CAPTURE: next_state = VIEW_CAPTURE;
+            VIEW_CAPTURE:   next_state = PROJ_CAPTURE;
+            PROJ_CAPTURE:   next_state = NDC_CAPTURE;
+            NDC_CAPTURE:    next_state = SCREEN_CAPTURE;
+            SCREEN_CAPTURE: next_state = WRITE_X;
+            WRITE_X:        next_state = WRITE_Y;
+            WRITE_Y:        next_state = WRITE_DONE;
+            WRITE_DONE:     next_state = NEXT_VERTEX;
+            NEXT_VERTEX: begin
+                if (vertex_idx == nvertex - 16'd1)
+                    next_state = HOLD;
+                else
+                    next_state = READ_X_ADDR;
+            end
+            HOLD: next_state = HOLD;
+            default: next_state = WAIT_MATRIX;
+        endcase
+    end
+
+    // ===== FSM state register =====
+    always @(posedge clk or negedge rstn) begin
+        if (!rstn)
+            state <= WAIT_MATRIX;
+        else
+            state <= next_state;
+    end
+
+    // ===== Clocked datapath and SRAM outputs =====
+    // Outputs retain their rising-edge timing after separating the FSM logic.
+    always @(posedge clk or negedge rstn) begin
+        if (!rstn) begin
+            addrv       <= 20'd0;
+            wev         <= 1'b0;
+            wdatav      <= 32'd0;
+            vertex_x    <= 32'd0;
+            vertex_y    <= 32'd0;
+            vertex_z    <= 32'd0;
+            view_x      <= 32'd0;
+            view_y      <= 32'd0;
+            view_z      <= 32'd0;
+            view_w      <= 32'd0;
+            clip_x      <= 32'd0;
+            clip_y      <= 32'd0;
+            clip_z      <= 32'd0;
+            clip_w      <= 32'd0;
+            ndc_x       <= 32'd0;
+            ndc_y       <= 32'd0;
+            ndc_z       <= 32'd0;
+            screen_x    <= 32'd0;
+            screen_y    <= 32'd0;
+            vertex_idx  <= 16'd0;
+            vertex_base <= 20'd0;
+            finish      <= 1'b0;
+            addri       <= 20'd0;
+            wei         <= 1'b0;
+            wdatai      <= 32'd0;
+            addrf       <= 20'd0;
+            wef         <= 1'b0;
+            wdataf      <= 32'd0;
+        end else begin
+            // These interfaces are idle until triangle/frame processing is added.
+            // Assign normal-operation values as well as reset values: reset-only
+            // assignments would describe unnecessary reset-controlled storage.
+            finish <= 1'b0;
+            addri  <= 20'd0;
+            wei    <= 1'b0;
+            wdatai <= 32'd0;
+            addrf  <= 20'd0;
+            wef    <= 1'b0;
+            wdataf <= 32'd0;
+
+            case (state)
                 READ_X_ADDR: begin
                     addrv <= vertex_base;
                     wev   <= 1'b0;
-                    state <= READ_X_WAIT;
                 end
-
-                // Wait for SRAM to produce result
-                READ_X_WAIT: begin
-                    state <= READ_X_CAPTURE;
-                end
-
-                // Capture the read data from SRAM
-                READ_X_CAPTURE: begin
-                    vertex_x <= rdatav;
-                    state    <= READ_Y_ADDR;
-                end
-
+                READ_X_CAPTURE: vertex_x <= rdatav;
                 READ_Y_ADDR: begin
                     addrv <= vertex_base + 20'd1;
                     wev   <= 1'b0;
-                    state <= READ_Y_WAIT;
                 end
-
-                READ_Y_WAIT: begin
-                    state <= READ_Y_CAPTURE;
-                end
-
-                READ_Y_CAPTURE: begin
-                    vertex_y <= rdatav;
-                    state    <= READ_Z_ADDR;
-                end
-
+                READ_Y_CAPTURE: vertex_y <= rdatav;
                 READ_Z_ADDR: begin
                     addrv <= vertex_base + 20'd2;
                     wev   <= 1'b0;
-                    state <= READ_Z_WAIT;
                 end
-
-                READ_Z_WAIT: begin
-                    state <= READ_Z_CAPTURE;
-                end
-
-                READ_Z_CAPTURE: begin
-                    vertex_z <= rdatav;
-                    state    <= VIEW_CAPTURE;
-                end
-
+                READ_Z_CAPTURE: vertex_z <= rdatav;
                 VIEW_CAPTURE: begin
                     view_x <= view_result[0];
                     view_y <= view_result[1];
                     view_z <= view_result[2];
                     view_w <= view_result[3];
-                    state  <= PROJ_CAPTURE;
                 end
-
                 PROJ_CAPTURE: begin
                     clip_x <= clip_result[0];
                     clip_y <= clip_result[1];
                     clip_z <= clip_result[2];
                     clip_w <= clip_result[3];
-                    state  <= NDC_CAPTURE;
                 end
-
                 NDC_CAPTURE: begin
                     ndc_x <= ndc_x_result;
                     ndc_y <= ndc_y_result;
                     ndc_z <= ndc_z_result;
-                    state <= SCREEN_CAPTURE;
                 end
-
                 SCREEN_CAPTURE: begin
                     screen_x <= screen_x_result;
                     screen_y <= screen_y_result;
-                    state <= WRITE_X;
                 end
-
                 WRITE_X: begin
-                        addrv  <= vertex_base;
-                        wdatav <= screen_x;
-                        wev    <= 1'b1;
-                        state  <= WRITE_Y;
-                    end
-
-                WRITE_Y: begin
-                        addrv  <= vertex_base + 20'd1;
-                        wdatav <= screen_y;
-                        wev    <= 1'b1;
-                        state  <= WRITE_DONE;
-                    end
-
-                WRITE_DONE: begin
-                    // SRAM commits screen_y on this edge; slot base+2 is unused.
-                    wev   <= 1'b0;
-                    state <= NEXT_VERTEX;
+                    addrv  <= vertex_base;
+                    wdatav <= screen_x;
+                    wev    <= 1'b1;
                 end
-
+                WRITE_Y: begin
+                    addrv  <= vertex_base + 20'd1;
+                    wdatav <= screen_y;
+                    wev    <= 1'b1;
+                end
+                WRITE_DONE: wev <= 1'b0;
                 NEXT_VERTEX: begin
-                    if (vertex_idx == nvertex - 16'd1) begin
-                        state <= HOLD;
-                    end else begin
+                    if (vertex_idx != nvertex - 16'd1) begin
                         vertex_idx  <= vertex_idx + 16'd1;
                         vertex_base <= vertex_base + 20'd3;
-                        state       <= READ_X_ADDR;
                     end
                 end
-                
-                HOLD: begin
-                    // Do nothing, just hold the final state
-                    state <= HOLD;
-                end
-
                 default: begin
-                    state <= WAIT_MATRIX;
+                    // Clocked registers hold their previous values.
                 end
             endcase
         end
     end
-
-
 endmodule
