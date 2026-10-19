@@ -156,8 +156,15 @@ module test;
             case (dut.state)
                 dut.READ_I_ADDR: prepare_triangle_check;
                 dut.NEXT_TRIANGLE: check_triangle_complete;
-                dut.READ_I_CAPTURE: check_index_response(0);
-                dut.READ_J_CAPTURE: check_index_response(1);
+                dut.READ_I_WAIT: check_index_address(0);
+                dut.READ_I_CAPTURE: begin
+                    check_index_address(1);
+                    check_index_response(0);
+                end
+                dut.READ_J_CAPTURE: begin
+                    check_index_address(2);
+                    check_index_response(1);
+                end
                 dut.READ_K_CAPTURE: check_index_response(2);
                 dut.READ_TRI_ADDR: check_triangle_read(0);
                 dut.READ_TRI_WAIT: check_triangle_read(1);
@@ -446,15 +453,25 @@ module test;
         end
     endtask
 
+    // Check each issued address on the edge when the SRAM consumes it.
+    // With overlapping requests, this address is ahead of the captured response.
+    task automatic check_index_address(input integer slot);
+        begin
+            if (addri !== 3*checked_triangles + slot)
+                $fatal(1, "FAIL: triangle index request slot=%0d expected addr=%0d actual=%0d",
+                    slot, 3*checked_triangles + slot, addri);
+        end
+    endtask
+
     task automatic check_index_response(input integer slot);
         begin
             if ((nvertex == 0) || (ntriangle == 0))
                 $fatal(1, "FAIL: index capture without a vertex/triangle input");
             if (vertex_write_count !== 2*nvertex)
                 $fatal(1, "FAIL: triangle read started before all vertices were written");
-            if ((index_capture_count !== slot) || (addri !== 3*checked_triangles + slot))
-                $fatal(1, "FAIL: triangle capture slot=%0d count=%0d addr=%0d",
-                    slot, index_capture_count, addri);
+            if (index_capture_count !== slot)
+                $fatal(1, "FAIL: triangle capture slot=%0d count=%0d",
+                    slot, index_capture_count);
             if (rdatai !== original_index[3*checked_triangles + slot])
                 $fatal(1, "FAIL: triangle index response slot=%0d expected=%h actual=%h",
                     slot, original_index[3*checked_triangles + slot], rdatai);

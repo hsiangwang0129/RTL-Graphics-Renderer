@@ -44,11 +44,7 @@ module core (
     localparam READ_I_ADDR    = 6'd20;
     localparam READ_I_WAIT    = 6'd21;
     localparam READ_I_CAPTURE = 6'd22;
-    localparam READ_J_ADDR    = 6'd23;
-    localparam READ_J_WAIT    = 6'd24;
     localparam READ_J_CAPTURE = 6'd25;
-    localparam READ_K_ADDR    = 6'd26;
-    localparam READ_K_WAIT    = 6'd27;
     localparam READ_K_CAPTURE = 6'd28;
     localparam READ_TRI_ADDR    = 6'd29;
     localparam READ_TRI_WAIT    = 6'd30;
@@ -976,12 +972,8 @@ module core (
             end
             READ_I_ADDR:    next_state = READ_I_WAIT;
             READ_I_WAIT:    next_state = READ_I_CAPTURE;
-            READ_I_CAPTURE: next_state = READ_J_ADDR;
-            READ_J_ADDR:    next_state = READ_J_WAIT;
-            READ_J_WAIT:    next_state = READ_J_CAPTURE;
-            READ_J_CAPTURE: next_state = READ_K_ADDR;
-            READ_K_ADDR:    next_state = READ_K_WAIT;
-            READ_K_WAIT:    next_state = READ_K_CAPTURE;
+            READ_I_CAPTURE: next_state = READ_J_CAPTURE;
+            READ_J_CAPTURE: next_state = READ_K_CAPTURE;
             READ_K_CAPTURE: next_state = READ_TRI_ADDR;
             READ_TRI_ADDR: next_state = READ_TRI_WAIT;
             READ_TRI_WAIT: next_state = READ_TRI_CAPTURE;
@@ -1155,19 +1147,17 @@ module core (
                     addri <= triangle_base;
                     wei   <= 1'b0;
                 end
-                READ_I_CAPTURE: begin
-                    tri_i <= rdatai;
-                end
-                READ_J_ADDR: begin
+                READ_I_WAIT: begin
+                    // SRAM is reading i on this edge; queue j for the next edge.
                     addri <= triangle_base + 20'd1;
-                    wei   <= 1'b0;
+                end
+                READ_I_CAPTURE: begin
+                    // Capture i while queuing k. rdatai is from an earlier address.
+                    tri_i <= rdatai;
+                    addri <= triangle_base + 20'd2;
                 end
                 READ_J_CAPTURE: begin
                     tri_j <= rdatai;
-                end
-                READ_K_ADDR: begin
-                    addri <= triangle_base + 20'd2;
-                    wei   <= 1'b0;
                 end
                 READ_K_CAPTURE: begin
                     tri_k <= rdatai;
