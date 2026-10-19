@@ -1,5 +1,48 @@
 # Full rendering testbench
 
+## Merged handoff states (2026-10-19)
+
+`SCREEN_CAPTURE` now issues the x write directly from `screen_x_result`, and
+`WRITE_Y` uses the stable `screen_y_result`. The intermediate screen registers
+and `WRITE_X` are removed. `WRITE_DONE` commits y while advancing the vertex
+index/base, removing `NEXT_VERTEX`; each vertex now takes 11 cycles.
+`BBOX_CAPTURE` initializes the first pixel from the combinational start results
+and branches using `bbox_outside_result`, removing `PIXEL_INIT`; each triangle
+now takes `25 + Nscan` cycles. `NEXT_TRIANGLE` still drains the last Frame write.
+
+Vertex checks now run on the falling edge after both screen writes commit,
+including the final vertex's direct transition to `HOLD` with zero triangles.
+The registered bbox is checked on its first scan/drain edge, before the first
+candidate or skipped triangle is consumed. The external stress bbox hook follows
+that observation point. Golden/reference arithmetic is unchanged.
+
+Local Icarus / C FP32 / behavioral DW runs passed p1-p4 in detailed mode and p2
+in normal mode against the original assignment Frame goldens:
+
+| Pattern | Previous cycles | Current cycles | Additional saved cycles |
+|---|---:|---:|---:|
+| p1 | 64,862 | 62,590 | 2,272 |
+| p2 | 1,361,305 | 1,278,227 | 83,078 |
+| p3 | 1,333,354 | 1,250,276 | 83,078 |
+| p4 | 1,340,253 | 1,257,175 | 83,078 |
+
+Each public run saves exactly `2*nvertex + ntriangle` cycles. The current
+nonempty-input formula is `11*nvertex + 25*ntriangle + sum(Nscan) + 1`.
+See [public results](../02_verify/build/state_handoff_public/results.json) and
+[optimize_handoff_states.md](optimize_handoff_states.md) for timing and server commands.
+
+All 111 directed/random/count-limit stress scenes passed, including 65,535
+vertices and 65,535 triangles. Every scene's cycle delta matches
+`2*nvertex + processed_triangles`, and candidate/write counts match the preceding
+revision. Current RTL/TB hashes match both result sets; memory and FP helper
+modules are unchanged. The known p140 FP32-reference numerical diagnostic remains
+excluded; exact geometric coverage is zero, and its reference/input is unchanged.
+See [stress results](../02_verify/build/state_handoff/results.json) and
+[cycle/hash verification](../02_verify/build/state_handoff/verification.json).
+
+This revision has not run with the course VCS/DW or SpyGlass installation.
+The following sections retain results from earlier revisions.
+
 ## Five-cycle raw vertex reads (2026-10-19)
 
 Raw vertex x/y/z reads now take five cycles instead of nine, reducing each
@@ -95,7 +138,8 @@ render, while retaining its name for command compatibility:
    read/scan monitors. Compare the three index captures with the input snapshot.
 3. Check all six screen-coordinate `ADDR -> WAIT -> CAPTURE` sequences for
    every triangle, including counter reset between triangles and SRAM responses.
-4. At `PIXEL_INIT`, capture the integer bbox bounds. Require exactly one scan
+4. On the first scan/drain edge after `BBOX_CAPTURE`, capture the integer bbox
+   bounds. Require exactly one scan
    initialization per triangle and the expected row-major coordinate sequence,
    inclusive endpoint and candidate count. Outside bboxes produce no candidates.
 5. Check each candidate's integer-to-FP32 conversion and center `(x+0.5,y+0.5)`.

@@ -153,6 +153,11 @@ module test;
                 $fatal(1, "FAIL: finish must assert only upon entering terminal HOLD");
             if (finish && (checked_triangles != ((nvertex != 0) ? ntriangle : 0)))
                 $fatal(1, "FAIL: finish before all triangles completed");
+            // BBOX_CAPTURE initializes bounds and the first pixel together.
+            // Observe their registered values on the first scan/drain edge.
+            if (((dut.state == dut.PIXEL_SCAN) || (dut.state == dut.NEXT_TRIANGLE)) &&
+                (scan_init_count == 0))
+                prepare_scan_check;
             case (dut.state)
                 dut.READ_X_ADDR: check_vertex_read(0);
                 dut.READ_X_WAIT: check_vertex_read(1);
@@ -174,7 +179,6 @@ module test;
                 dut.READ_TRI_ADDR: check_triangle_read(0);
                 dut.READ_TRI_WAIT: check_triangle_read(1);
                 dut.READ_TRI_CAPTURE: check_triangle_read(2);
-                dut.PIXEL_INIT: prepare_scan_check;
                 dut.PIXEL_SCAN: check_scan_pixel;
                 default: begin end
             endcase
@@ -577,7 +581,7 @@ module test;
                    dut.bbox_y_start, dut.bbox_y_end} === 1'bx))
                 $fatal(1, "FAIL: repeated scan initialization or unknown bbox");
             if ((wev !== 1'b0) || (wef !== 1'b0) || (finish !== 1'b0))
-                $fatal(1, "FAIL: unexpected write/finish at PIXEL_INIT");
+                $fatal(1, "FAIL: unexpected write/finish at scan entry");
             scan_x_start = dut.bbox_x_start;
             scan_x_end = dut.bbox_x_end;
             scan_y_start = dut.bbox_y_start;
@@ -670,7 +674,7 @@ module test;
     task check_scan_complete;
         begin
             if (scan_init_count != ((nvertex != 0) && (ntriangle != 0)))
-                $fatal(1, "FAIL: missing/unexpected PIXEL_INIT");
+                $fatal(1, "FAIL: missing/unexpected bbox scan initialization");
             if (scan_pixel_count != scan_expected_count)
                 $fatal(1, "FAIL: scan count expected=%0d actual=%0d",
                     scan_expected_count, scan_pixel_count);
@@ -749,8 +753,8 @@ module test;
         end
     endtask
 
-    // Called at the falling edge in NEXT_VERTEX: both screen writes have committed,
-    // and the index/base and intermediate registers still belong to this vertex.
+    // Called at the falling edge after WRITE_DONE: both screen writes have committed.
+    // The index/base have advanced, while datapath results still belong to idx.
     task automatic check_vertex(input integer idx);
         reg [31:0] v [0:3];
         reg [31:0] c [0:3];
@@ -759,9 +763,10 @@ module test;
         integer row;
         begin
             base = 3 * idx;
-            if ((dut.vertex_idx !== idx) || (dut.vertex_base !== base))
-                $fatal(1, "FAIL: expected vertex=%0d base=%0d, actual idx=%0d base=%0d",
-                    idx, base, dut.vertex_idx, dut.vertex_base);
+            if ((dut.vertex_idx !== ((idx == nvertex-1) ? idx : idx+1)) ||
+                (dut.vertex_base !== ((idx == nvertex-1) ? base : base+3)))
+                $fatal(1, "FAIL: vertex=%0d did not advance/hold correctly, actual idx=%0d base=%0d",
+                    idx, dut.vertex_idx, dut.vertex_base);
 
             check_word(idx, "raw x", dut.vertex_x, original_vertex[base]);
             check_word(idx, "raw y", dut.vertex_y, original_vertex[base+1]);
@@ -813,8 +818,8 @@ module test;
             check_word(idx, "y_offset", dut.y_offset, oy);
             check_word(idx, "x_half", dut.x_half, hx);
             check_word(idx, "y_half", dut.y_half, hy);
-            check_word(idx, "screen_x", dut.screen_x, sx);
-            check_word(idx, "screen_y", dut.screen_y, sy);
+            check_word(idx, "screen_x_result", dut.screen_x_result, sx);
+            check_word(idx, "screen_y_result", dut.screen_y_result, sy);
             check_word(idx, "SRAM x", vertex_mem.mem[base], sx);
             check_word(idx, "SRAM y", vertex_mem.mem[base+1], sy);
             // A no-stray-write check for unused storage, not a z-transform check.
@@ -843,7 +848,9 @@ module test;
             while ((finish !== 1'b1) && (vertex_cycles < cycle_limit)) begin
                 @(negedge clk);
                 vertex_cycles = vertex_cycles + 1;
-                if (dut.state === dut.NEXT_VERTEX) begin
+                // Even write count means y has committed. Check after that edge's
+                // NBA updates, including a final WRITE_DONE -> HOLD transition.
+                if (vertex_write_count/2 > checked_vertices) begin
                     if (checked_vertices >= nvertex)
                         $fatal(1, "FAIL: processed more vertices than nvertex");
                     check_vertex(checked_vertices);
@@ -852,7 +859,7 @@ module test;
                         ((checked_vertices+1) % 1000 == 0))
                         $display("Checked vertex %0d/%0d: screen_x=%h screen_y=%h",
                             checked_vertices+1, nvertex,
-                            dut.screen_x, dut.screen_y);
+                            dut.screen_x_result, dut.screen_y_result);
                     checked_vertices = checked_vertices + 1;
                 end
             end

@@ -33,10 +33,8 @@ module core (
     localparam HOLD           = 6'd12;
     localparam NDC_CAPTURE    = 6'd13;
     localparam SCREEN_CAPTURE = 6'd14;
-    localparam WRITE_X        = 6'd15;
     localparam WRITE_Y        = 6'd16;
     localparam WRITE_DONE     = 6'd18;
-    localparam NEXT_VERTEX    = 6'd19;
     localparam READ_I_ADDR    = 6'd20;
     localparam READ_I_WAIT    = 6'd21;
     localparam READ_I_CAPTURE = 6'd22;
@@ -46,7 +44,6 @@ module core (
     localparam READ_TRI_WAIT    = 6'd30;
     localparam READ_TRI_CAPTURE = 6'd31;
     localparam BBOX_CAPTURE    = 6'd32;
-    localparam PIXEL_INIT      = 6'd33;
     localparam PIXEL_SCAN      = 6'd34;
     localparam NEXT_TRIANGLE   = 6'd35;
 
@@ -121,9 +118,6 @@ module core (
     wire [7:0] y_half_status;
     wire [7:0] screen_x_status;
     wire [7:0] screen_y_status;
-
-    reg [31:0] screen_x;
-    reg [31:0] screen_y;
 
     // ===== Stage 6: triangle assembly ======
     reg [15:0] triangle_idx;
@@ -948,11 +942,10 @@ module core (
             VIEW_CAPTURE:   next_state = PROJ_CAPTURE;
             PROJ_CAPTURE:   next_state = NDC_CAPTURE;
             NDC_CAPTURE:    next_state = SCREEN_CAPTURE;
-            SCREEN_CAPTURE: next_state = WRITE_X;
-            WRITE_X:        next_state = WRITE_Y;
+            SCREEN_CAPTURE: next_state = WRITE_Y;
             WRITE_Y:        next_state = WRITE_DONE;
-            WRITE_DONE:     next_state = NEXT_VERTEX;
-            NEXT_VERTEX: begin
+            // SRAM commits the y write on this edge; then advance or finish.
+            WRITE_DONE: begin
                 if (vertex_idx == nvertex - 16'd1) begin
                     if (ntriangle == 16'd0)
                         next_state = HOLD;
@@ -976,9 +969,9 @@ module core (
                     next_state = READ_TRI_ADDR;
             end
 
-            BBOX_CAPTURE: next_state = PIXEL_INIT;
-            PIXEL_INIT: begin
-                if (bbox_outside)
+            BBOX_CAPTURE: begin
+                // The registered outside flag still belongs to the previous bbox.
+                if (bbox_outside_result)
                     next_state = NEXT_TRIANGLE;
                 else
                     next_state = PIXEL_SCAN;
@@ -1033,8 +1026,6 @@ module core (
             ndc_x        <= 32'd0;
             ndc_y        <= 32'd0;
             ndc_z        <= 32'd0;
-            screen_x     <= 32'd0;
-            screen_y     <= 32'd0;
             tri_i        <= 32'd0;
             tri_j        <= 32'd0;
             tri_k        <= 32'd0;
@@ -1115,21 +1106,20 @@ module core (
                     ndc_z <= ndc_z_result;
                 end
                 SCREEN_CAPTURE: begin
-                    screen_x <= screen_x_result;
-                    screen_y <= screen_y_result;
-                end
-                WRITE_X: begin
+                    // Capture screen x directly in the registered SRAM outputs.
                     addrv  <= vertex_base;
-                    wdatav <= screen_x;
+                    wdatav <= screen_x_result;
                     wev    <= 1'b1;
                 end
                 WRITE_Y: begin
+                    // ndc_y holds until the next vertex, so this result is stable.
                     addrv  <= vertex_base + 20'd1;
-                    wdatav <= screen_y;
+                    wdatav <= screen_y_result;
                     wev    <= 1'b1;
                 end
-                WRITE_DONE: wev <= 1'b0;
-                NEXT_VERTEX: begin
+                WRITE_DONE: begin
+                    // The old outputs commit y; disable further writes and advance.
+                    wev <= 1'b0;
                     if (vertex_idx != nvertex - 16'd1) begin
                         vertex_idx  <= vertex_idx + 16'd1;
                         vertex_base <= vertex_base + 20'd3;
@@ -1206,12 +1196,9 @@ module core (
                         bbox_x_end   <= bbox_x_end_result;
                         bbox_y_start <= bbox_y_start_result;
                         bbox_y_end   <= bbox_y_end_result;
-                    end
-                end
-                PIXEL_INIT: begin
-                    if (!bbox_outside) begin
-                        pixel_x <= bbox_x_start;
-                        pixel_y <= bbox_y_start;
+                        // Use this triangle's results, not the old bbox registers.
+                        pixel_x <= bbox_x_start_result;
+                        pixel_y <= bbox_y_start_result;
                     end
                 end
                 PIXEL_SCAN: begin

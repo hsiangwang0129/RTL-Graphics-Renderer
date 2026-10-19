@@ -2,6 +2,8 @@
 
 這次使用與 [i／j／k 連續讀取](optimize_read_ijk.md) 相同的排程，讓原始頂點的三個座標重疊讀取。每個 vertex 的總處理時間從 **17 拍降為 13 拍**。
 
+本文件保留「剛完成 x／y／z 五拍讀取」時的成本與驗證結果。後續已合併交接 state，現在每個 vertex 共 **11 拍**、每個 triangle 共 **`25 + Nscan` 拍**；五拍讀取本身相同，新的寫回／bbox 時序見 [optimize_handoff_states.md](optimize_handoff_states.md)。
+
 ## 1. 讀取的資料與地址
 
 `vertex_base = 3 × vertex_idx`，指向目前頂點在 Vertex SRAM 的起始 word：
