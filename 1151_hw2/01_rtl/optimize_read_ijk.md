@@ -143,6 +143,8 @@ READ_TRI_ADDR：開始讀六個 screen 座標
 
 ### 公開測資的本機實測
 
+下表記錄「index 已優化、原始 vertex 尚未優化」時的結果。後續原始 x／y／z 的五拍讀取與新 cycles 見 [optimize_read_xyz.md](optimize_read_xyz.md)。
+
 使用 Icarus、C FP32 VPI 與自寫 DW 行為替身，p1–p4 的詳細模式皆通過原始作業 Frame golden 比對，以及 index 地址／資料、頂點、coverage 與寫入時序檢查：
 
 | Pattern | 優化前 cycles | 優化後 cycles | 節省 |

@@ -1,5 +1,40 @@
 # Full rendering testbench
 
+## Five-cycle raw vertex reads (2026-10-19)
+
+Raw vertex x/y/z reads now take five cycles instead of nine, reducing each
+vertex from 17 to 13 cycles. `READ_X_WAIT` issues y, and `READ_X_CAPTURE`
+captures x while issuing z. The new `check_vertex_read` monitor checks consumed
+addresses, original x/y/z responses, read enables and completion of the previous
+vertex's screen writes. The transform and screen write sequence is unchanged.
+
+Local Icarus / C FP32 / behavioral DW regression passed p1-p4 in detailed mode
+against the original assignment Frame goldens, plus p2 in normal mode:
+
+| Pattern | Previous index-optimized cycles | Current cycles | Additional saved cycles |
+|---|---:|---:|---:|
+| p1 | 67,646 | 64,862 | 2,784 |
+| p2 | 1,463,241 | 1,361,305 | 101,936 |
+| p3 | 1,435,290 | 1,333,354 | 101,936 |
+| p4 | 1,442,189 | 1,340,253 | 101,936 |
+
+All 111 previously passing directed/random/count-limit stress scenes passed,
+including 65,535 vertices and 65,535 triangles. Every scene's incremental cycle
+saving was verified as `4 * nvertex`. The known p140 FP32-reference numerical
+diagnostic was excluded; its exact geometric coverage is zero, and neither its
+input/reference nor the coverage arithmetic was changed.
+
+Current source hashes match both result sets; memory and FP helper modules also
+match the preceding revision. See [public results](../02_verify/build/xyz_read5_public/results.json),
+[stress results](../02_verify/build/xyz_read5/results.json), and
+[cycle/hash verification](../02_verify/build/xyz_read5/verification.json).
+The current nonempty-input cycle formula is
+`13*nvertex + 26*ntriangle + sum(Nscan) + 1`.
+
+This revision has not run with the course VCS/DW or SpyGlass installation.
+The schedule and server commands are in [optimize_read_xyz.md](optimize_read_xyz.md).
+The following sections retain results from earlier revisions.
+
 ## Five-cycle triangle index reads (2026-10-19)
 
 The i/j/k index read sequence now takes five cycles instead of nine. The TB

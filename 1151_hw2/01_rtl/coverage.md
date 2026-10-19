@@ -48,6 +48,8 @@ Frame 寫入訊號 + 下一個 pixel_x / pixel_y
 
 coverage 開始以前，目前實作先完成所有頂點的 view、projection、perspective divide 與 viewport 轉換，將 screen x/y 寫回 Vertex SRAM 的 `3*i`、`3*i+1`；`3*i+2` 的原 z 保留。這是內部資料安排，最後 grading 要檢查的是 Frame Memory。
 
+原始 vertex 的 x／y／z 已使用五拍連續讀取，每個頂點包含轉換與寫回共 13 拍；詳細排程見 [optimize_read_xyz.md](optimize_read_xyz.md)。
+
 ```mermaid
 flowchart TD
     V[所有頂點轉換與寫回完成] --> I[讀三個 index：i / j / k]
@@ -421,6 +423,8 @@ finish <= (next_state == HOLD);
 | 合計 | `26 + Nscan` |
 
 有效 bbox 的 `Nscan=(x_end-x_start+1)*(y_end-y_start+1)`；完全在畫面外則為 0。pixel 中心轉換、三條 edge 計算與符號判斷沒有額外 state 開銷。
+
+頂點的五拍讀取也已實作，每個 vertex 共 13 拍。對一般非空輸入，目前 TB 從矩陣傳輸結束後計數，總成本為 `13*nvertex + 26*ntriangle + ΣNscan + 1`。
 
 既有本機驗證使用 C native FP32 VPI 搭配 DW 行為替身，執行完整 RTL 與 SRAM：公開 p1–p4 已逐一比對完整 65,536 個 Frame pixels；候選點、寫入、全三角形迭代與 finish 也有階段檢查，另有空場景、繞向、退化、邊界尺寸與最大三角形數等 directed tests。這些結果不等於已跑過正式 Synopsys DW 模型、hidden patterns、SpyGlass 或合成時序；細節與數據統一記錄於 [testbench.md](testbench.md)。
 

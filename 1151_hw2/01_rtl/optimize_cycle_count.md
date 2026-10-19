@@ -1,12 +1,14 @@
 # Cycle count 優化分析（原版成本）
 
-進度更新：三個 index 的讀取已從 9 拍改成 5 拍，每個三角形省 4 拍；詳見 [optimize_read_ijk.md](optimize_read_ijk.md)。六個 screen 座標與原始 vertex 的連續讀取尚未實作。下文保留優化前的數據與完整規劃，原本的 `30 + Nscan` 現為 `26 + Nscan`。
+進度更新：三個 index 與原始 vertex x／y／z 的讀取都已從 9 拍改成 5 拍，分別每個三角形省 4 拍、每個頂點省 4 拍。詳見 [optimize_read_ijk.md](optimize_read_ijk.md) 與 [optimize_read_xyz.md](optimize_read_xyz.md)。六個 triangle screen 座標的連續讀取尚未實作。
+
+目前每個 vertex 為 **13 拍**，每個 triangle 為 **`26 + Nscan` 拍**。一般非空輸入依目前 TB 計數方式：`13 × nvertex + 26 × ntriangle + ΣNscan + 1`。下文保留兩項優化前的數據與完整規劃。
 
 **目前有不少可以縮短的 state 流程，其中最明顯的是 SRAM 讀取。** 不過要看「每筆資料花幾拍」，單純減少 state 名稱不會自動變快。
 
 例如 `PIXEL_SCAN` 只有一個 state，卻可能停留數萬拍；把 `ADDR／WAIT／CAPTURE` 改成一個 state 加 counter，如果仍等三拍，cycle count 就相同。
 
-我已對照目前程式與公開測資數據，這輪先分析，尚未修改 RTL。
+以下為優化前的分析紀錄；各項是否已實作，請以上方進度與對應的優化文件為準。
 
 **先拆解現在的成本。**
 

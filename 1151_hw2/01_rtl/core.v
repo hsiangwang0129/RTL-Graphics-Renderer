@@ -26,11 +26,7 @@ module core (
     localparam READ_X_ADDR    = 6'd1;
     localparam READ_X_WAIT    = 6'd2;
     localparam READ_X_CAPTURE = 6'd3;
-    localparam READ_Y_ADDR    = 6'd4;
-    localparam READ_Y_WAIT    = 6'd5;
     localparam READ_Y_CAPTURE = 6'd6;
-    localparam READ_Z_ADDR    = 6'd7;
-    localparam READ_Z_WAIT    = 6'd8;
     localparam READ_Z_CAPTURE = 6'd9;
     localparam VIEW_CAPTURE   = 6'd10;
     localparam PROJ_CAPTURE   = 6'd11;
@@ -946,12 +942,8 @@ module core (
             end
             READ_X_ADDR:    next_state = READ_X_WAIT;
             READ_X_WAIT:    next_state = READ_X_CAPTURE;
-            READ_X_CAPTURE: next_state = READ_Y_ADDR;
-            READ_Y_ADDR:    next_state = READ_Y_WAIT;
-            READ_Y_WAIT:    next_state = READ_Y_CAPTURE;
-            READ_Y_CAPTURE: next_state = READ_Z_ADDR;
-            READ_Z_ADDR:    next_state = READ_Z_WAIT;
-            READ_Z_WAIT:    next_state = READ_Z_CAPTURE;
+            READ_X_CAPTURE: next_state = READ_Y_CAPTURE;
+            READ_Y_CAPTURE: next_state = READ_Z_CAPTURE;
             READ_Z_CAPTURE: next_state = VIEW_CAPTURE;
             VIEW_CAPTURE:   next_state = PROJ_CAPTURE;
             PROJ_CAPTURE:   next_state = NDC_CAPTURE;
@@ -1094,16 +1086,16 @@ module core (
                     addrv <= vertex_base;
                     wev   <= 1'b0;
                 end
-                READ_X_CAPTURE: vertex_x <= rdatav;
-                READ_Y_ADDR: begin
+                READ_X_WAIT: begin
+                    // SRAM is reading x on this edge; queue y for the next edge.
                     addrv <= vertex_base + 20'd1;
-                    wev   <= 1'b0;
+                end
+                READ_X_CAPTURE: begin
+                    // Capture x while queuing z; rdatav is from an earlier address.
+                    vertex_x <= rdatav;
+                    addrv <= vertex_base + 20'd2;
                 end
                 READ_Y_CAPTURE: vertex_y <= rdatav;
-                READ_Z_ADDR: begin
-                    addrv <= vertex_base + 20'd2;
-                    wev   <= 1'b0;
-                end
                 READ_Z_CAPTURE: vertex_z <= rdatav;
                 VIEW_CAPTURE: begin
                     view_x <= view_result[0];
