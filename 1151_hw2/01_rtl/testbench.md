@@ -1,5 +1,49 @@
 # Full rendering testbench
 
+## Five-cycle triangle index reads (2026-10-19)
+
+The i/j/k index read sequence now takes five cycles instead of nine. The TB
+checks issued addresses on the SRAM consumption edges and compares captured
+responses with the original index snapshot separately; the active address may
+already refer to the next response. Six screen-coordinate reads remain unchanged.
+
+Local Icarus / C FP32 / behavioral DW regression passed public p1-p4 in detailed
+mode, plus p2 in normal mode, against the original assignment Frame goldens:
+
+| Pattern | Baseline cycles | Optimized cycles | Saved cycles |
+|---|---:|---:|---:|
+| p1 | 71,166 | 67,646 | 3,520 |
+| p2 | 1,591,681 | 1,463,241 | 128,440 |
+| p3 | 1,563,730 | 1,435,290 | 128,440 |
+| p4 | 1,570,629 | 1,442,189 | 128,440 |
+
+The 111 previously passing directed/random/count-limit stress scenes all passed
+again, including 65,535 vertices and 65,535 triangles. Each scene's cycle delta
+was checked against `4 * processed_triangles`; scenes with no triangles save zero.
+The known p140 FP32-reference numerical diagnostic was excluded from this
+regression; its input/reference and the coverage arithmetic were not changed.
+Results and source hashes are recorded in
+[public results](../02_verify/build/ijk_read5_public/results.json),
+[stress results](../02_verify/build/ijk_read5/results.json), and
+[cycle/hash verification](../02_verify/build/ijk_read5/verification.json).
+
+This revision has not run with the course VCS/DW or SpyGlass installation.
+Earlier cycle tables below describe the baseline implementation. The updated
+schedule and server commands are in [optimize_read_ijk.md](optimize_read_ijk.md).
+
+## Additional hidden-style stress suite (2026-10-19)
+
+The user's VCS screenshots confirm public p1-p4 PASS in normal golden mode.
+The new reproducible suite in [02_verify](../02_verify/README.md) runs the actual
+RTL from reset to finish, with independent Python full-viewport expectations,
+per-triangle covered counts, external bbox/screen checks and memory canaries.
+Locally, 111 directed/random/count-limit scenes passed. An additional adversarial
+thin outside triangle exposes a seven-pixel discrepancy between full-viewport
+per-operation FP32 edge tests and the RTL's bbox rejection. Exact geometry covers
+zero pixels in that scene; the official golden is unknown. See
+[stress results](../02_verify/RESULTS.md) before claiming hidden correctness.
+These new scenes have not yet run against the course VCS/DW installation.
+
 ## What the test covers
 
 The normal mode waits for `finish`, then compares all 65,536 Frame words with
