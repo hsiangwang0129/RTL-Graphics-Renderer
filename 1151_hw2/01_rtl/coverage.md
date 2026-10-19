@@ -18,7 +18,7 @@
 | `tri_ix/iy`、`tri_jx/jy`、`tri_kx/ky` | 暫存器，保存三角形的螢幕座標 | `READ_TRI_CAPTURE` 讀入，掃描期間保持 |
 | `bbox_*_result` | 組合計算結果 | 跟隨三角形座標與畫面尺寸變化 |
 | `bbox_x_start/end`、`bbox_y_start/end` | 暫存器，保存整數掃描界限 | `BBOX_CAPTURE` 保存 |
-| `pixel_x/y` | 暫存器，目前候選 pixel 的整數編號 | `PIXEL_INIT` 載入起點，`PIXEL_SCAN` 推進 |
+| `pixel_x/y` | 暫存器，目前候選 pixel 的整數編號 | `BBOX_CAPTURE` 用 `_result` 載入起點，`PIXEL_SCAN` 推進 |
 | `pixel_x/y_fp`、`pixel_center_x/y` | 組合訊號 | 跟隨 `pixel_x/y` 變化 |
 | `tri_area2`、`edge_value` | 組合訊號 | 跟隨頂點或中心座標變化 |
 | `pixel_covered` | 組合判斷結果，包含 state 條件 | 只有 `PIXEL_SCAN` 中可能為 1 |
@@ -48,16 +48,15 @@ Frame 寫入訊號 + 下一個 pixel_x / pixel_y
 
 coverage 開始以前，目前實作先完成所有頂點的 view、projection、perspective divide 與 viewport 轉換，將 screen x/y 寫回 Vertex SRAM 的 `3*i`、`3*i+1`；`3*i+2` 的原 z 保留。這是內部資料安排，最後 grading 要檢查的是 Frame Memory。
 
-原始 vertex 的 x／y／z 已使用五拍連續讀取，每個頂點包含轉換與寫回共 13 拍；詳細排程見 [optimize_read_xyz.md](optimize_read_xyz.md)。
+原始 vertex 的 x／y／z 已使用五拍連續讀取；合併 screen 寫出與頂點交接後，每個頂點包含轉換與寫回共 11 拍。讀取排程見 [optimize_read_xyz.md](optimize_read_xyz.md)，交接時序見 [optimize_handoff_states.md](optimize_handoff_states.md)。
 
 ```mermaid
 flowchart TD
     V[所有頂點轉換與寫回完成] --> I[讀三個 index：i / j / k]
     I --> C[讀六個 screen 座標：ix / iy / jx / jy / kx / ky]
-    C --> B[BBOX_CAPTURE：保存 bbox、畫面外判斷與整數界限]
-    B --> P[PIXEL_INIT]
-    P -->|bbox 在畫面外| N[NEXT_TRIANGLE]
-    P -->|有候選範圍：載入起點| S[PIXEL_SCAN：採用目前 pixel 的 coverage]
+    C --> B[BBOX_CAPTURE：保存 bbox、判斷 outside 並載入起點]
+    B -->|bbox 在畫面外| N[NEXT_TRIANGLE]
+    B -->|有候選範圍| S[PIXEL_SCAN：採用目前 pixel 的 coverage]
     S --> W{目前 pixel covered？}
     W -->|是| Q[送出 Frame 寫入]
     W -->|否| U[不寫入 Frame]
@@ -142,7 +141,7 @@ width == 0 或 height == 0
 或 max_y < 0 或 min_y >= height
 ```
 
-若 `bbox_outside` 為 1，`PIXEL_INIT` 直接前往 `NEXT_TRIANGLE`。沒有被排除只代表「可能有 covered pixel」，不保證一定有。
+在 `BBOX_CAPTURE`，若組合結果 `bbox_outside_result` 為 1，直接前往 `NEXT_TRIANGLE`；否則載入起點並進入 `PIXEL_SCAN`。同拍保存的 `bbox_outside` 仍是舊值，不能用它決定這次跳轉。沒有被排除只代表「可能有 covered pixel」，不保證一定有。
 
 這裡比較的是 **bbox 的浮點數界限** 與 **畫面邊界**。`width/height` 原本是整數，須先用 `DW_fp_i2flt` 轉成 `width_fp/height_fp`，才可交給浮點比較器；把整數補成 32 bit 並不會變成 FP32。
 
@@ -153,7 +152,7 @@ width == 0 或 height == 0
 1. 將 bbox 的轉換輸入限制在浮點數 `[0,width]`／`[0,height]`。
 2. 用 `DW_fp_flt2i`、`rnd=3'b001` 向零取整。輸入已非負，因此等同 floor。
 3. 將整數界限限制到 `width-1`／`height-1`，得到 inclusive 的 start/end。
-4. 在 `BBOX_CAPTURE` 保存界限、原 FP bbox 與 outside flag。
+4. 在 `BBOX_CAPTURE` 保存界限、原 FP bbox 與 outside flag；有效時，同時用 start 的組合結果初始化 pixel。
 
 以 `width=160` 為例：
 
@@ -169,16 +168,18 @@ width == 0 或 height == 0
 
 這是一個保守的候選範圍。例如最大 x=25.7 時可能掃到中心 x=25.5，也可能掃到其他不滿足三角形條件的點；多掃的候選點不會直接上色。
 
-## 5. PIXEL_INIT 與逐列掃描
+## 5. BBOX_CAPTURE 載入起點與逐列掃描
 
-`PIXEL_INIT` 在 bbox 有效時，於 rising edge 載入：
+`BBOX_CAPTURE` 在 bbox 有效時，於同一個 rising edge 保存界限並載入：
 
-```text
-pixel_x = bbox_x_start
-pixel_y = bbox_y_start
+```verilog
+pixel_x <= bbox_x_start_result;
+pixel_y <= bbox_y_start_result;
 ```
 
-接著進入 `PIXEL_SCAN`。逐列掃描就是先走完同一列的 x，再回到左端、把 y 加 1。例如界限為 x=`2..4`、y=`3..4`：
+必須使用 `_result`；`bbox_x_start/y_start` 在這個 edge 的 `<=` 右側仍是上一個三角形的值。原本獨立的 `PIXEL_INIT` 已合併到這拍，因此每個三角形省 1 拍，包括完全在畫面外者。
+
+接著進入 `PIXEL_SCAN`，第一個中心座標與 edge 有完整一拍可計算。逐列掃描就是先走完同一列的 x，再回到左端、把 y 加 1。例如界限為 x=`2..4`、y=`3..4`：
 
 ```text
 (2,3) → (3,3) → (4,3)
@@ -336,7 +337,7 @@ assign pixel_covered = (state == PIXEL_SCAN) && !bbox_outside &&
 
 | 時間／時脈邊緣 | state | DUT 的動作 | Frame SRAM 的動作 |
 |---|---|---|---|
-| t0 rising edge | `PIXEL_INIT` | 載入 P0 的整數座標，進入 SCAN | 沒有本三角形的新寫入 |
+| t0 rising edge | `BBOX_CAPTURE` | 保存 bbox 並以 `_result` 載入 P0，進入 SCAN | 沒有本三角形的新寫入 |
 | t0 到 t1 之間 | `PIXEL_SCAN` | 組合電路算 P0 中心、edge、coverage | 等待下一個 rising edge |
 | t1 rising edge | `PIXEL_SCAN` | 採用 P0 結果；若 covered，登錄 P0 寫入；座標推進 P1 | 此時尚未採用剛登錄的 P0 寫入 |
 | t1 到 t2 之間 | `PIXEL_SCAN` | 組合電路改算 P1 | P0 寫入訊號已穩定 |
@@ -416,15 +417,14 @@ finish <= (next_state == HOLD);
 |---|---:|
 | 三個 index，連續送地址與擷取 | 5 |
 | 六個座標，各 ADDR / WAIT / CAPTURE | 18 |
-| BBOX_CAPTURE | 1 |
-| PIXEL_INIT | 1 |
+| BBOX_CAPTURE，含起點初始化 | 1 |
 | NEXT_TRIANGLE，含最後寫入收尾 | 1 |
 | 候選 pixel 掃描 | 每個 1 拍 |
-| 合計 | `26 + Nscan` |
+| 合計 | `25 + Nscan` |
 
 有效 bbox 的 `Nscan=(x_end-x_start+1)*(y_end-y_start+1)`；完全在畫面外則為 0。pixel 中心轉換、三條 edge 計算與符號判斷沒有額外 state 開銷。
 
-頂點的五拍讀取也已實作，每個 vertex 共 13 拍。對一般非空輸入，目前 TB 從矩陣傳輸結束後計數，總成本為 `13*nvertex + 26*ntriangle + ΣNscan + 1`。
+頂點的五拍讀取與交接合併也已實作，每個 vertex 共 11 拍。對一般非空輸入，目前 TB 從矩陣傳輸結束後計數，總成本為 `11*nvertex + 25*ntriangle + ΣNscan + 1`。`NEXT_TRIANGLE` 保留最後 Frame 寫入提交的工作。
 
 既有本機驗證使用 C native FP32 VPI 搭配 DW 行為替身，執行完整 RTL 與 SRAM：公開 p1–p4 已逐一比對完整 65,536 個 Frame pixels；候選點、寫入、全三角形迭代與 finish 也有階段檢查，另有空場景、繞向、退化、邊界尺寸與最大三角形數等 directed tests。這些結果不等於已跑過正式 Synopsys DW 模型、hidden patterns、SpyGlass 或合成時序；細節與數據統一記錄於 [testbench.md](testbench.md)。
 

@@ -2,7 +2,9 @@
 
 進度更新：三個 index 與原始 vertex x／y／z 的讀取都已從 9 拍改成 5 拍，分別每個三角形省 4 拍、每個頂點省 4 拍。詳見 [optimize_read_ijk.md](optimize_read_ijk.md) 與 [optimize_read_xyz.md](optimize_read_xyz.md)。六個 triangle screen 座標的連續讀取尚未實作。
 
-目前每個 vertex 為 **13 拍**，每個 triangle 為 **`26 + Nscan` 拍**。一般非空輸入依目前 TB 計數方式：`13 × nvertex + 26 × ntriangle + ΣNscan + 1`。下文保留兩項優化前的數據與完整規劃。
+交接合併也已完成：`SCREEN_CAPTURE` 直接送出 x 寫入、`WRITE_DONE` 同拍推進 vertex、`BBOX_CAPTURE` 同拍載入第一個 pixel。每個 vertex 再省 2 拍、每個 triangle 再省 1 拍；詳見 [optimize_handoff_states.md](optimize_handoff_states.md)。`NEXT_TRIANGLE` 仍保留最後 Frame 寫入的提交拍。
+
+目前每個 vertex 為 **11 拍**，每個 triangle 為 **`25 + Nscan` 拍**。一般非空輸入依目前 TB 計數方式：`11 × nvertex + 25 × ntriangle + ΣNscan + 1`。下文保留原始數據與完整規劃，各節的 state 名稱與成本以原版為準。
 
 **目前有不少可以縮短的 state 流程，其中最明顯的是 SRAM 讀取。** 不過要看「每筆資料花幾拍」，單純減少 state 名稱不會自動變快。
 
