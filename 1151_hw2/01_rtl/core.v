@@ -1,83 +1,103 @@
 module core (
-    input clk, 
-    input rstn,
-    input [7:0] width, 
-    input [7:0] height,
-    input [15:0] nvertex, 
-    input [15:0] ntriangle,
-    input [31:0] matrix, 
-    input valid,
-    output reg finish,
-    output reg [19:0] addrv, 
-    output reg wev, 
-    output reg [31:0] wdatav, 
-    input [31:0] rdatav,
-    output reg [19:0] addri, 
-    output reg wei, 
-    output reg [31:0] wdatai, 
-    input [31:0] rdatai,
-    output reg [19:0] addrf, 
-    output reg wef, 
-    output reg [31:0] wdataf, 
-    input [31:0] rdataf
+    input             clk,
+    input             rstn,
+    input      [7:0]  width,
+    input      [7:0]  height,
+    input      [15:0] nvertex,
+    input      [15:0] ntriangle,
+    input      [31:0] matrix,
+    input             valid,
+    output reg        finish,
+    output reg [19:0] addrv,
+    output reg        wev,
+    output reg [31:0] wdatav,
+    input      [31:0] rdatav,
+    output reg [19:0] addri,
+    output reg        wei,
+    output reg [31:0] wdatai,
+    input      [31:0] rdatai,
+    output reg [19:0] addrf,
+    output reg        wef,
+    output reg [31:0] wdataf,
+    input      [31:0] rdataf
 );
-    // ===== FSM state encoding =====
-    localparam WAIT_MATRIX    = 5'd0;
-    localparam READ_X_ADDR    = 5'd1;
-    localparam READ_X_WAIT    = 5'd2;
-    localparam READ_X_CAPTURE = 5'd3;
-    localparam READ_Y_ADDR    = 5'd4;
-    localparam READ_Y_WAIT    = 5'd5;
-    localparam READ_Y_CAPTURE = 5'd6;
-    localparam READ_Z_ADDR    = 5'd7;
-    localparam READ_Z_WAIT    = 5'd8;
-    localparam READ_Z_CAPTURE = 5'd9;
-    localparam VIEW_CAPTURE   = 5'd10;
-    localparam PROJ_CAPTURE   = 5'd11;
-    localparam HOLD           = 5'd12;
-    localparam NDC_CAPTURE    = 5'd13;
-    localparam SCREEN_CAPTURE = 5'd14;
-    localparam WRITE_X    = 5'd15;
-    localparam WRITE_Y    = 5'd16;
-    localparam WRITE_DONE = 5'd18;
-    localparam NEXT_VERTEX = 5'd19;
+    // ===== FSM state encoding (numeric values preserved) =====
+    localparam WAIT_MATRIX    = 6'd0;
+    localparam READ_X_ADDR    = 6'd1;
+    localparam READ_X_WAIT    = 6'd2;
+    localparam READ_X_CAPTURE = 6'd3;
+    localparam READ_Y_ADDR    = 6'd4;
+    localparam READ_Y_WAIT    = 6'd5;
+    localparam READ_Y_CAPTURE = 6'd6;
+    localparam READ_Z_ADDR    = 6'd7;
+    localparam READ_Z_WAIT    = 6'd8;
+    localparam READ_Z_CAPTURE = 6'd9;
+    localparam VIEW_CAPTURE   = 6'd10;
+    localparam PROJ_CAPTURE   = 6'd11;
+    localparam HOLD           = 6'd12;
+    localparam NDC_CAPTURE    = 6'd13;
+    localparam SCREEN_CAPTURE = 6'd14;
+    localparam WRITE_X        = 6'd15;
+    localparam WRITE_Y        = 6'd16;
+    localparam WRITE_DONE     = 6'd18;
+    localparam NEXT_VERTEX    = 6'd19;
+    localparam READ_I_ADDR    = 6'd20;
+    localparam READ_I_WAIT    = 6'd21;
+    localparam READ_I_CAPTURE = 6'd22;
+    localparam READ_J_ADDR    = 6'd23;
+    localparam READ_J_WAIT    = 6'd24;
+    localparam READ_J_CAPTURE = 6'd25;
+    localparam READ_K_ADDR    = 6'd26;
+    localparam READ_K_WAIT    = 6'd27;
+    localparam READ_K_CAPTURE = 6'd28;
+    localparam READ_TRI_ADDR    = 6'd29;
+    localparam READ_TRI_WAIT    = 6'd30;
+    localparam READ_TRI_CAPTURE = 6'd31;
+    localparam BBOX_CAPTURE    = 6'd32;
+    localparam PIXEL_INIT      = 6'd33;
+    localparam PIXEL_SCAN      = 6'd34;
+    localparam NEXT_TRIANGLE   = 6'd35;
 
     // ===== Constants =====
-    localparam [31:0] FP_ONE = 32'h3F800000;    // Homogeneous coordinate w = 1
+    localparam [31:0] FP_ONE  = 32'h3F800000;  // Homogeneous coordinate w = 1
     localparam [31:0] FP_HALF = 32'h3F000000;
 
-    // ===== FSM state register =====
-    reg [4:0] state;
-    reg [4:0] next_state;
-
     // ===== Matrix capture (streaming input from `matrix` port) =====
-    reg [31:0] matrix_buf [0:31];
+    reg [31:0] matrix_buf        [0:31];
     reg [4:0]  matrix_count;
     reg [4:0]  next_matrix_count;
     reg        matrix_done;
     integer matrix_reset_idx;
 
+    // ===== Vertex iteration =====
+    reg [15:0] vertex_idx;
+    reg [19:0] vertex_base;
+
+    // ===== FSM registers =====
+    reg [5:0] state;
+    reg [5:0] next_state;
+
     // ===== Stage 1: raw vertex read-back (from vertex memory) =====
     reg  [31:0] vertex_x;
     reg  [31:0] vertex_y;
     reg  [31:0] vertex_z;
-    wire [31:0] q [0:3];              // homogeneous coordinate (x, y, z, 1)
+    wire [31:0] q [0:3];  // Homogeneous coordinate (x, y, z, 1)
 
-    // ===== Stage 2: view transform  q' = Mv * q =====
-    wire [31:0] view_result [0:3];    // combinational dot-product outputs
+    // ===== Stage 2: view transform q' = Mv * q =====
+    wire [31:0] view_result [0:3];  // Combinational dot-product outputs
     reg  [31:0] view_x;
     reg  [31:0] view_y;
     reg  [31:0] view_z;
-    reg  [31:0] view_w;               // captured version of view_result
+    reg  [31:0] view_w;             // Captured version of view_result
 
-    // ===== Stage 3: projection transform  q'' = Mp * q' =====
-    wire [31:0] clip_result [0:3];    // combinational dot-product outputs
+    // ===== Stage 3: projection transform q'' = Mp * q' =====
+    wire [31:0] clip_result [0:3];  // Combinational dot-product outputs
     reg  [31:0] clip_x;
     reg  [31:0] clip_y;
     reg  [31:0] clip_z;
-    reg  [31:0] clip_w;               // captured version of clip_result
-    
-    // ===== Stage 4: clip space to NDC (perspective divide) =====
+    reg  [31:0] clip_w;             // Captured version of clip_result
+
+    // ===== Stage 4: perspective divide from clip space to NDC =====
     wire [31:0] ndc_x_result;
     wire [31:0] ndc_y_result;
     wire [31:0] ndc_z_result;
@@ -89,7 +109,7 @@ module core (
     reg [31:0] ndc_y;
     reg [31:0] ndc_z;
 
-    // ===== Stage 5: Convert the NDC of the vertex to screen space =====
+    // ===== Stage 5: convert NDC to screen space =====
     wire [31:0] width_fp;
     wire [31:0] height_fp;
     wire [7:0] width_fp_status;
@@ -113,16 +133,81 @@ module core (
     reg [31:0] screen_x;
     reg [31:0] screen_y;
 
-    // ===== process all vertices
-    reg [15:0] vertex_idx;
-    reg [19:0] vertex_base;
+    // ===== Stage 6: triangle assembly ======
+    reg [15:0] triangle_idx;
+    reg [19:0] triangle_base;
+    reg [31:0] tri_i;
+    reg [31:0] tri_j;
+    reg [31:0] tri_k;
+    reg [31:0] tri_ix, tri_iy;
+    reg [31:0] tri_jx, tri_jy;
+    reg [31:0] tri_kx, tri_ky;
+    reg [2:0]  tri_coord_count;
+    reg [2:0] next_tri_coord_count;
+    reg [31:0] bbox_min_x, bbox_max_x;
+    reg [31:0] bbox_min_y, bbox_max_y;
+    reg        bbox_outside;
+    wire        tri_ix_lt_jx;
+    wire [31:0] min_ij_x;
+    wire [31:0] max_ij_x;
+    wire min_ij_x_lt_kx;
+    wire max_ij_x_lt_kx;
+    wire [31:0] bbox_min_x_result;
+    wire [31:0] bbox_max_x_result;
+    wire        tri_iy_lt_jy;
+    wire [31:0] min_ij_y;
+    wire [31:0] max_ij_y;
+    wire min_ij_y_lt_ky;
+    wire max_ij_y_lt_ky;
+    wire [31:0] bbox_min_y_result;
+    wire [31:0] bbox_max_y_result;
+    wire bbox_max_x_lt_zero;
+    wire bbox_min_x_eq_width;
+    wire bbox_min_x_gt_width;
+    wire bbox_max_y_lt_zero;
+    wire bbox_min_y_eq_height;
+    wire bbox_min_y_gt_height;
+    wire bbox_outside_x;
+    wire bbox_outside_y;
+    wire bbox_outside_result;
 
-    //datapath
+    // Inclusive integer pixel bounds; use only when bbox_outside is low.
+    reg [7:0] bbox_x_start, bbox_x_end;
+    reg [7:0] bbox_y_start, bbox_y_end;
+    wire bbox_max_x_gt_width;
+    wire bbox_max_y_gt_height;
+    wire [31:0] bbox_min_x_clamped, bbox_max_x_clamped;
+    wire [31:0] bbox_min_y_clamped, bbox_max_y_clamped;
+    wire [31:0] bbox_min_x_int, bbox_max_x_int;
+    wire [31:0] bbox_min_y_int, bbox_max_y_int;
+    wire [7:0] bbox_min_x_int_status, bbox_max_x_int_status;
+    wire [7:0] bbox_min_y_int_status, bbox_max_y_int_status;
+    wire [7:0] viewport_max_x, viewport_max_y;
+    wire [7:0] bbox_x_start_result, bbox_x_end_result;
+    wire [7:0] bbox_y_start_result, bbox_y_end_result;
+
+    // ===== Stage 7: row-major traversal of bbox candidates =====
+    reg [7:0] pixel_x, pixel_y;
+    wire [31:0] pixel_x_fp, pixel_y_fp;
+    wire [31:0] pixel_center_x, pixel_center_y;
+    wire [7:0] pixel_x_fp_status, pixel_y_fp_status;
+    wire [7:0] pixel_center_x_status, pixel_center_y_status;
+
+    // ===== Stage 8: signed-area coverage for the current sample center =====
+    wire [31:0] tri_area2;
+    wire [31:0] edge_value [0:2];  // ijp, jkp, kip
+    wire tri_area_gt_zero, tri_area_lt_zero, tri_area_unordered;
+    wire [2:0] edge_eq_zero, edge_lt_zero, edge_gt_zero, edge_unordered;
+    wire all_edges_nonnegative, all_edges_nonpositive;
+    wire pixel_covered;  // Valid candidate coverage only during PIXEL_SCAN.
+
+    // ===== Datapath: homogeneous input vector =====
     assign q[0] = vertex_x;
     assign q[1] = vertex_y;
     assign q[2] = vertex_z;
     assign q[3] = FP_ONE;
 
+    // ===== Datapath: view transform =====
     fp_dot4 u_view_x (
         .a0(matrix_buf[0]),
         .a1(matrix_buf[1]),
@@ -179,6 +264,7 @@ module core (
         .result(view_result[3])
     );
 
+    // ===== Datapath: projection transform =====
     fp_dot4 u_proj_x (
         .a0(matrix_buf[16]),
         .a1(matrix_buf[17]),
@@ -206,6 +292,7 @@ module core (
 
         .result(clip_result[1])
     );
+
     fp_dot4 u_proj_z (
         .a0(matrix_buf[24]),
         .a1(matrix_buf[25]),
@@ -233,7 +320,8 @@ module core (
 
         .result(clip_result[3])
     );
-    
+
+    // ===== Datapath: clip space to NDC =====
     DW_fp_div #(
         .sig_width(23),
         .exp_width(8),
@@ -270,6 +358,7 @@ module core (
         .status(ndc_z_status)
     );
 
+    // ===== Datapath: integer viewport dimensions to FP32 =====
     DW_fp_i2flt #(
         .sig_width(23),
         .exp_width(8),
@@ -294,6 +383,7 @@ module core (
         .status(height_fp_status)
     );
 
+    // ===== Datapath: NDC offset and viewport scaling =====
     DW_fp_add #(
         .sig_width(23),
         .exp_width(8),
@@ -366,6 +456,438 @@ module core (
         .status(screen_y_status)
     );
 
+    // ===== Datapath: pixel indices to FP32 sample centers =====
+    // Combinational outputs for the current candidate; use during PIXEL_SCAN.
+    // No extra state or register is needed between conversion and addition.
+    DW_fp_i2flt #(
+        .sig_width(23),
+        .exp_width(8),
+        .isize(32),
+        .isign(0)
+    ) u_pixel_x_to_fp (
+        .a({24'd0, pixel_x}),
+        .rnd(3'b000),
+        .z(pixel_x_fp),
+        .status(pixel_x_fp_status)
+    );
+
+    DW_fp_i2flt #(
+        .sig_width(23),
+        .exp_width(8),
+        .isize(32),
+        .isign(0)
+    ) u_pixel_y_to_fp (
+        .a({24'd0, pixel_y}),
+        .rnd(3'b000),
+        .z(pixel_y_fp),
+        .status(pixel_y_fp_status)
+    );
+
+    DW_fp_add #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_pixel_center_x (
+        .a(pixel_x_fp),
+        .b(FP_HALF),
+        .rnd(3'b000),
+        .z(pixel_center_x),
+        .status(pixel_center_x_status)
+    );
+
+    DW_fp_add #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_pixel_center_y (
+        .a(pixel_y_fp),
+        .b(FP_HALF),
+        .rnd(3'b000),
+        .z(pixel_center_y),
+        .status(pixel_center_y_status)
+    );
+
+    // ===== Datapath: triangle orientation and three parallel edge tests =====
+    fp_edge u_triangle_area (
+        .ax(tri_ix), .ay(tri_iy), .bx(tri_jx), .by(tri_jy),
+        .px(tri_kx), .py(tri_ky), .area2(tri_area2)
+    );
+    fp_edge u_edge_ij (
+        .ax(tri_ix), .ay(tri_iy), .bx(tri_jx), .by(tri_jy),
+        .px(pixel_center_x), .py(pixel_center_y), .area2(edge_value[0])
+    );
+    fp_edge u_edge_jk (
+        .ax(tri_jx), .ay(tri_jy), .bx(tri_kx), .by(tri_ky),
+        .px(pixel_center_x), .py(pixel_center_y), .area2(edge_value[1])
+    );
+    fp_edge u_edge_ki (
+        .ax(tri_kx), .ay(tri_ky), .bx(tri_ix), .by(tri_iy),
+        .px(pixel_center_x), .py(pixel_center_y), .area2(edge_value[2])
+    );
+
+    DW_fp_cmp #(.sig_width(23), .exp_width(8), .ieee_compliance(0)) u_cmp_triangle_area (
+        .a(tri_area2), .b(32'd0), .zctr(1'b0),
+        .aeqb(), .altb(tri_area_lt_zero), .agtb(tri_area_gt_zero),
+        .unordered(tri_area_unordered), .z0(), .z1(), .status0(), .status1()
+    );
+    genvar edge_idx;
+    generate
+        for (edge_idx = 0; edge_idx < 3; edge_idx = edge_idx + 1) begin : g_edge_compare
+            DW_fp_cmp #(.sig_width(23), .exp_width(8), .ieee_compliance(0)) u_cmp_zero (
+                .a(edge_value[edge_idx]), .b(32'd0), .zctr(1'b0),
+                .aeqb(edge_eq_zero[edge_idx]), .altb(edge_lt_zero[edge_idx]),
+                .agtb(edge_gt_zero[edge_idx]), .unordered(edge_unordered[edge_idx]),
+                .z0(), .z1(), .status0(), .status1()
+            );
+        end
+    endgenerate
+
+    // Equality includes either sign of FP zero, so triangle edges are covered.
+    // A zero-area main triangle satisfies neither strict orientation test.
+    assign all_edges_nonnegative = &(edge_gt_zero | edge_eq_zero);
+    assign all_edges_nonpositive = &(edge_lt_zero | edge_eq_zero);
+    assign pixel_covered = (state == PIXEL_SCAN) && !bbox_outside &&
+                           !tri_area_unordered && !(|edge_unordered) &&
+                           ((tri_area_gt_zero && all_edges_nonnegative) ||
+                            (tri_area_lt_zero && all_edges_nonpositive));
+
+    // ===== DW_fp comparison for triangle bounding box =====
+    DW_fp_cmp #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_cmp_ix_jx (
+        .a(tri_ix),
+        .b(tri_jx),
+        .zctr(1'b0),
+        .aeqb(),
+        .altb(tri_ix_lt_jx),
+        .agtb(),
+        .unordered(),
+        .z0(),
+        .z1(),
+        .status0(),
+        .status1()
+    );
+
+    assign min_ij_x = tri_ix_lt_jx ? tri_ix : tri_jx;
+    assign max_ij_x = tri_ix_lt_jx ? tri_jx : tri_ix;
+
+    DW_fp_cmp #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_cmp_min_ij_x_kx (
+        .a(min_ij_x),
+        .b(tri_kx),
+        .zctr(1'b0),
+        .aeqb(),
+        .altb(min_ij_x_lt_kx),
+        .agtb(),
+        .unordered(),
+        .z0(),
+        .z1(),
+        .status0(),
+        .status1()
+    );
+
+    DW_fp_cmp #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_cmp_max_ij_x_kx (
+        .a(max_ij_x),
+        .b(tri_kx),
+        .zctr(1'b0),
+        .aeqb(),
+        .altb(max_ij_x_lt_kx),
+        .agtb(),
+        .unordered(),
+        .z0(),
+        .z1(),
+        .status0(),
+        .status1()
+    );
+
+    assign bbox_min_x_result =
+        min_ij_x_lt_kx ? min_ij_x : tri_kx;
+
+    assign bbox_max_x_result =
+        max_ij_x_lt_kx ? tri_kx : max_ij_x;
+
+    DW_fp_cmp #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_cmp_iy_jy (
+        .a(tri_iy),
+        .b(tri_jy),
+        .zctr(1'b0),
+        .aeqb(),
+        .altb(tri_iy_lt_jy),
+        .agtb(),
+        .unordered(),
+        .z0(),
+        .z1(),
+        .status0(),
+        .status1()
+    );
+
+    assign min_ij_y = tri_iy_lt_jy ? tri_iy : tri_jy;
+    assign max_ij_y = tri_iy_lt_jy ? tri_jy : tri_iy;
+
+    DW_fp_cmp #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_cmp_min_ij_y_ky (
+        .a(min_ij_y),
+        .b(tri_ky),
+        .zctr(1'b0),
+        .aeqb(),
+        .altb(min_ij_y_lt_ky),
+        .agtb(),
+        .unordered(),
+        .z0(),
+        .z1(),
+        .status0(),
+        .status1()
+    );
+
+    DW_fp_cmp #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_cmp_max_ij_y_ky (
+        .a(max_ij_y),
+        .b(tri_ky),
+        .zctr(1'b0),
+        .aeqb(),
+        .altb(max_ij_y_lt_ky),
+        .agtb(),
+        .unordered(),
+        .z0(),
+        .z1(),
+        .status0(),
+        .status1()
+    );
+
+    assign bbox_min_y_result =
+        min_ij_y_lt_ky ? min_ij_y : tri_ky;
+
+    assign bbox_max_y_result =
+        max_ij_y_lt_ky ? tri_ky : max_ij_y;
+
+    // Compare the combinational bbox results so the bounds and outside flag
+    // describe the same triangle when captured together in BBOX_CAPTURE.
+    DW_fp_cmp #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_cmp_bbox_max_x_zero (
+        .a(bbox_max_x_result),
+        .b(32'h00000000),
+        .zctr(1'b0),
+        .aeqb(),
+        .altb(bbox_max_x_lt_zero),
+        .agtb(),
+        .unordered(),
+        .z0(),
+        .z1(),
+        .status0(),
+        .status1()
+    );
+
+    DW_fp_cmp #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_cmp_bbox_min_x_width (
+        .a(bbox_min_x_result),
+        .b(width_fp),
+        .zctr(1'b0),
+        .aeqb(bbox_min_x_eq_width),
+        .altb(),
+        .agtb(bbox_min_x_gt_width),
+        .unordered(),
+        .z0(),
+        .z1(),
+        .status0(),
+        .status1()
+    );
+
+    DW_fp_cmp #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_cmp_bbox_max_y_zero (
+        .a(bbox_max_y_result),
+        .b(32'h00000000),
+        .zctr(1'b0),
+        .aeqb(),
+        .altb(bbox_max_y_lt_zero),
+        .agtb(),
+        .unordered(),
+        .z0(),
+        .z1(),
+        .status0(),
+        .status1()
+    );
+
+    DW_fp_cmp #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_cmp_bbox_min_y_height (
+        .a(bbox_min_y_result),
+        .b(height_fp),
+        .zctr(1'b0),
+        .aeqb(bbox_min_y_eq_height),
+        .altb(),
+        .agtb(bbox_min_y_gt_height),
+        .unordered(),
+        .z0(),
+        .z1(),
+        .status0(),
+        .status1()
+    );
+
+    // Conservative rejection only; remaining candidates still need coverage.
+    assign bbox_outside_x =
+        (width == 8'd0) || bbox_max_x_lt_zero ||
+        bbox_min_x_eq_width || bbox_min_x_gt_width;
+
+    assign bbox_outside_y =
+        (height == 8'd0) || bbox_max_y_lt_zero ||
+        bbox_min_y_eq_height || bbox_min_y_gt_height;
+
+    assign bbox_outside_result = bbox_outside_x || bbox_outside_y;
+
+    // Clamp bbox conversion inputs in FP32 before integer conversion.
+    // Vertex coordinates and the original FP32 bbox remain available for
+    // coverage and rejection; clamping only limits the pixel search range.
+    DW_fp_cmp #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_cmp_bbox_max_x_width (
+        .a(bbox_max_x_result),
+        .b(width_fp),
+        .zctr(1'b0),
+        .aeqb(),
+        .altb(),
+        .agtb(bbox_max_x_gt_width),
+        .unordered(),
+        .z0(),
+        .z1(),
+        .status0(),
+        .status1()
+    );
+
+    DW_fp_cmp #(
+        .sig_width(23),
+        .exp_width(8),
+        .ieee_compliance(0)
+    ) u_cmp_bbox_max_y_height (
+        .a(bbox_max_y_result),
+        .b(height_fp),
+        .zctr(1'b0),
+        .aeqb(),
+        .altb(),
+        .agtb(bbox_max_y_gt_height),
+        .unordered(),
+        .z0(),
+        .z1(),
+        .status0(),
+        .status1()
+    );
+
+    assign bbox_min_x_clamped =
+        bbox_min_x_result[31] ? 32'h00000000 :
+        (bbox_min_x_eq_width || bbox_min_x_gt_width) ? width_fp :
+        bbox_min_x_result;
+
+    assign bbox_max_x_clamped =
+        bbox_max_x_result[31] ? 32'h00000000 :
+        bbox_max_x_gt_width ? width_fp : bbox_max_x_result;
+
+    assign bbox_min_y_clamped =
+        bbox_min_y_result[31] ? 32'h00000000 :
+        (bbox_min_y_eq_height || bbox_min_y_gt_height) ? height_fp :
+        bbox_min_y_result;
+
+    assign bbox_max_y_clamped =
+        bbox_max_y_result[31] ? 32'h00000000 :
+        bbox_max_y_gt_height ? height_fp : bbox_max_y_result;
+
+    // All conversion inputs are nonnegative and bounded by width/height
+    // (at most 255). Rounding toward zero therefore implements floor.
+    DW_fp_flt2i #(
+        .sig_width(23),
+        .exp_width(8),
+        .isize(32),
+        .ieee_compliance(0)
+    ) u_bbox_min_x_to_int (
+        .a(bbox_min_x_clamped),
+        .rnd(3'b001),
+        .z(bbox_min_x_int),
+        .status(bbox_min_x_int_status)
+    );
+
+    DW_fp_flt2i #(
+        .sig_width(23),
+        .exp_width(8),
+        .isize(32),
+        .ieee_compliance(0)
+    ) u_bbox_max_x_to_int (
+        .a(bbox_max_x_clamped),
+        .rnd(3'b001),
+        .z(bbox_max_x_int),
+        .status(bbox_max_x_int_status)
+    );
+
+    DW_fp_flt2i #(
+        .sig_width(23),
+        .exp_width(8),
+        .isize(32),
+        .ieee_compliance(0)
+    ) u_bbox_min_y_to_int (
+        .a(bbox_min_y_clamped),
+        .rnd(3'b001),
+        .z(bbox_min_y_int),
+        .status(bbox_min_y_int_status)
+    );
+
+    DW_fp_flt2i #(
+        .sig_width(23),
+        .exp_width(8),
+        .isize(32),
+        .ieee_compliance(0)
+    ) u_bbox_max_y_to_int (
+        .a(bbox_max_y_clamped),
+        .rnd(3'b001),
+        .z(bbox_max_y_int),
+        .status(bbox_max_y_int_status)
+    );
+
+    // Dimensions are pixel counts: the last valid index is dimension - 1.
+    // Guard zero dimensions to avoid unsigned subtraction wrapping to 255.
+    assign viewport_max_x = (width == 8'd0) ? 8'd0 : width - 8'd1;
+    assign viewport_max_y = (height == 8'd0) ? 8'd0 : height - 8'd1;
+
+    assign bbox_x_start_result =
+        (bbox_min_x_int > {24'd0, viewport_max_x}) ?
+        viewport_max_x : bbox_min_x_int[7:0];
+    assign bbox_x_end_result =
+        (bbox_max_x_int > {24'd0, viewport_max_x}) ?
+        viewport_max_x : bbox_max_x_int[7:0];
+    assign bbox_y_start_result =
+        (bbox_min_y_int > {24'd0, viewport_max_y}) ?
+        viewport_max_y : bbox_min_y_int[7:0];
+    assign bbox_y_end_result =
+        (bbox_max_y_int > {24'd0, viewport_max_y}) ?
+        viewport_max_y : bbox_max_y_int[7:0];
+
     // ===== Matrix counter: combinational next value and clocked register =====
     always @(*) begin
         next_matrix_count = matrix_count;
@@ -377,13 +899,28 @@ module core (
         end
     end
 
-    always @(posedge clk or negedge rstn) begin
-        if (!rstn)
-            matrix_count <= 5'd0;
-        else
-            matrix_count <= next_matrix_count;
+    // ===== Triangle coordinate counter: combinational next value and clocked register =====
+    always @(*) begin
+        next_tri_coord_count = tri_coord_count;
+
+        if (state == READ_K_CAPTURE)
+            next_tri_coord_count = 3'd0;
+        else if ((state == READ_TRI_CAPTURE) &&
+                (tri_coord_count < 3'd5))
+            next_tri_coord_count = tri_coord_count + 3'd1;
     end
 
+    always @(posedge clk or negedge rstn) begin
+        if (!rstn) begin
+            matrix_count <= 5'd0;
+            tri_coord_count <= 3'd0;
+        end else begin
+            matrix_count <= next_matrix_count;
+            tri_coord_count <= next_tri_coord_count;
+        end
+    end
+
+    // ===== Matrix data and completion registers =====
     // Reset all matrix registers so rstn is not inferred as their data enable.
     always @(posedge clk or negedge rstn) begin
         if (!rstn) begin
@@ -428,11 +965,56 @@ module core (
             WRITE_Y:        next_state = WRITE_DONE;
             WRITE_DONE:     next_state = NEXT_VERTEX;
             NEXT_VERTEX: begin
-                if (vertex_idx == nvertex - 16'd1)
+                if (vertex_idx == nvertex - 16'd1) begin
+                    if (ntriangle == 16'd0)
+                        next_state = HOLD;
+                    else
+                        next_state = READ_I_ADDR;
+                end else begin
+                    next_state = READ_X_ADDR;
+                end
+            end
+            READ_I_ADDR:    next_state = READ_I_WAIT;
+            READ_I_WAIT:    next_state = READ_I_CAPTURE;
+            READ_I_CAPTURE: next_state = READ_J_ADDR;
+            READ_J_ADDR:    next_state = READ_J_WAIT;
+            READ_J_WAIT:    next_state = READ_J_CAPTURE;
+            READ_J_CAPTURE: next_state = READ_K_ADDR;
+            READ_K_ADDR:    next_state = READ_K_WAIT;
+            READ_K_WAIT:    next_state = READ_K_CAPTURE;
+            READ_K_CAPTURE: next_state = READ_TRI_ADDR;
+            READ_TRI_ADDR: next_state = READ_TRI_WAIT;
+            READ_TRI_WAIT: next_state = READ_TRI_CAPTURE;
+            READ_TRI_CAPTURE: begin
+                if(tri_coord_count == 3'd5)
+                    next_state = BBOX_CAPTURE;
+                else
+                    next_state = READ_TRI_ADDR;
+            end
+
+            BBOX_CAPTURE: next_state = PIXEL_INIT;
+            PIXEL_INIT: begin
+                if (bbox_outside)
+                    next_state = NEXT_TRIANGLE;
+                else
+                    next_state = PIXEL_SCAN;
+            end
+            PIXEL_SCAN: begin
+                if ((pixel_x == bbox_x_end) && (pixel_y == bbox_y_end))
+                    next_state = NEXT_TRIANGLE;
+                else
+                    next_state = PIXEL_SCAN;
+            end
+
+            // The final candidate's registered Frame write commits on the
+            // edge leaving this state, before finish becomes visible.
+            NEXT_TRIANGLE: begin
+                if (triangle_idx == ntriangle - 16'd1)
                     next_state = HOLD;
                 else
-                    next_state = READ_X_ADDR;
+                    next_state = READ_I_ADDR;
             end
+
             HOLD: next_state = HOLD;
             default: next_state = WAIT_MATRIX;
         endcase
@@ -450,40 +1032,65 @@ module core (
     // Outputs retain their rising-edge timing after separating the FSM logic.
     always @(posedge clk or negedge rstn) begin
         if (!rstn) begin
-            addrv       <= 20'd0;
-            wev         <= 1'b0;
-            wdatav      <= 32'd0;
-            vertex_x    <= 32'd0;
-            vertex_y    <= 32'd0;
-            vertex_z    <= 32'd0;
-            view_x      <= 32'd0;
-            view_y      <= 32'd0;
-            view_z      <= 32'd0;
-            view_w      <= 32'd0;
-            clip_x      <= 32'd0;
-            clip_y      <= 32'd0;
-            clip_z      <= 32'd0;
-            clip_w      <= 32'd0;
-            ndc_x       <= 32'd0;
-            ndc_y       <= 32'd0;
-            ndc_z       <= 32'd0;
-            screen_x    <= 32'd0;
-            screen_y    <= 32'd0;
-            vertex_idx  <= 16'd0;
-            vertex_base <= 20'd0;
-            finish      <= 1'b0;
-            addri       <= 20'd0;
-            wei         <= 1'b0;
-            wdatai      <= 32'd0;
-            addrf       <= 20'd0;
-            wef         <= 1'b0;
-            wdataf      <= 32'd0;
+            addrv        <= 20'd0;
+            wev          <= 1'b0;
+            wdatav       <= 32'd0;
+            vertex_x     <= 32'd0;
+            vertex_y     <= 32'd0;
+            vertex_z     <= 32'd0;
+            view_x       <= 32'd0;
+            view_y       <= 32'd0;
+            view_z       <= 32'd0;
+            view_w       <= 32'd0;
+            clip_x       <= 32'd0;
+            clip_y       <= 32'd0;
+            clip_z       <= 32'd0;
+            clip_w       <= 32'd0;
+            ndc_x        <= 32'd0;
+            ndc_y        <= 32'd0;
+            ndc_z        <= 32'd0;
+            screen_x     <= 32'd0;
+            screen_y     <= 32'd0;
+            tri_i        <= 32'd0;
+            tri_j        <= 32'd0;
+            tri_k        <= 32'd0;
+            vertex_idx   <= 16'd0;
+            vertex_base  <= 20'd0;
+            triangle_idx <= 16'd0;
+            triangle_base <= 20'd0;
+            finish       <= 1'b0;
+            addri        <= 20'd0;
+            wei          <= 1'b0;
+            wdatai       <= 32'd0;
+            addrf        <= 20'd0;
+            wef          <= 1'b0;
+            wdataf       <= 32'd0;
+            tri_ix       <= 32'd0;
+            tri_iy       <= 32'd0;
+            tri_jx       <= 32'd0;
+            tri_jy       <= 32'd0;
+            tri_kx       <= 32'd0;
+            tri_ky       <= 32'd0;
+            bbox_min_x <= 32'd0;
+            bbox_max_x <= 32'd0;
+            bbox_min_y <= 32'd0;
+            bbox_max_y <= 32'd0;
+            bbox_outside <= 1'b0;
+            bbox_x_start <= 8'd0;
+            bbox_x_end   <= 8'd0;
+            bbox_y_start <= 8'd0;
+            bbox_y_end   <= 8'd0;
+            pixel_x      <= 8'd0;
+            pixel_y      <= 8'd0;
         end else begin
-            // These interfaces are idle until triangle/frame processing is added.
+            // Index memory is read-only; Frame writes are enabled only for
+            // covered candidates below. SRAM consumes these registered outputs
+            // on the following rising edge, including in NEXT_TRIANGLE.
             // Assign normal-operation values as well as reset values: reset-only
             // assignments would describe unnecessary reset-controlled storage.
-            finish <= 1'b0;
-            addri  <= 20'd0;
+            // Registered completion: the terminal transition occurs only
+            // after vertex writes / the NEXT_TRIANGLE Frame-write drain.
+            finish <= (next_state == HOLD);
             wei    <= 1'b0;
             wdatai <= 32'd0;
             addrf  <= 20'd0;
@@ -542,6 +1149,108 @@ module core (
                     if (vertex_idx != nvertex - 16'd1) begin
                         vertex_idx  <= vertex_idx + 16'd1;
                         vertex_base <= vertex_base + 20'd3;
+                    end
+                end
+                READ_I_ADDR: begin
+                    addri <= triangle_base;
+                    wei   <= 1'b0;
+                end
+                READ_I_CAPTURE: begin
+                    tri_i <= rdatai;
+                end
+                READ_J_ADDR: begin
+                    addri <= triangle_base + 20'd1;
+                    wei   <= 1'b0;
+                end
+                READ_J_CAPTURE: begin
+                    tri_j <= rdatai;
+                end
+                READ_K_ADDR: begin
+                    addri <= triangle_base + 20'd2;
+                    wei   <= 1'b0;
+                end
+                READ_K_CAPTURE: begin
+                    tri_k <= rdatai;
+                end
+                READ_TRI_ADDR: begin
+                    if(tri_coord_count == 3'd0) begin
+                        addrv <= 3*tri_i;
+                    end else if(tri_coord_count == 3'd1) begin
+                        addrv <= 3*tri_i + 1;
+                    end else if(tri_coord_count == 3'd2) begin
+                        addrv <= 3*tri_j;
+                    end else if(tri_coord_count == 3'd3) begin
+                        addrv <= 3*tri_j + 1;
+                    end else if(tri_coord_count == 3'd4) begin
+                        addrv <= 3*tri_k;
+                    end else if(tri_coord_count == 3'd5) begin
+                        addrv <= 3*tri_k + 1;
+                    end
+                    wev   <= 1'b0;
+                end
+                READ_TRI_WAIT: begin
+
+                end
+                READ_TRI_CAPTURE: begin
+                    if(tri_coord_count == 3'd0) begin
+                        tri_ix <= rdatav;
+                    end else if(tri_coord_count == 3'd1) begin
+                        tri_iy <= rdatav;
+                    end else if(tri_coord_count == 3'd2) begin
+                        tri_jx <= rdatav;
+                    end else if(tri_coord_count == 3'd3) begin
+                        tri_jy <= rdatav;
+                    end else if(tri_coord_count == 3'd4) begin
+                        tri_kx <= rdatav;
+                    end else if(tri_coord_count == 3'd5) begin
+                        tri_ky <= rdatav;
+                    end
+
+                end
+
+                BBOX_CAPTURE: begin
+                    bbox_min_x <= bbox_min_x_result;
+                    bbox_max_x <= bbox_max_x_result;
+                    bbox_min_y <= bbox_min_y_result;
+                    bbox_max_y <= bbox_max_y_result;
+                    bbox_outside <= bbox_outside_result;
+                    if (bbox_outside_result) begin
+                        bbox_x_start <= 8'd0;
+                        bbox_x_end   <= 8'd0;
+                        bbox_y_start <= 8'd0;
+                        bbox_y_end   <= 8'd0;
+                    end else begin
+                        bbox_x_start <= bbox_x_start_result;
+                        bbox_x_end   <= bbox_x_end_result;
+                        bbox_y_start <= bbox_y_start_result;
+                        bbox_y_end   <= bbox_y_end_result;
+                    end
+                end
+                PIXEL_INIT: begin
+                    if (!bbox_outside) begin
+                        pixel_x <= bbox_x_start;
+                        pixel_y <= bbox_y_start;
+                    end
+                end
+                PIXEL_SCAN: begin
+                    if (pixel_covered) begin
+                        addrf  <= {4'd0, pixel_y, pixel_x}; // 256*y + x
+                        wef    <= 1'b1;
+                        wdataf <= 32'h000080FF;
+                    end
+                    // The current (pixel_x, pixel_y) is consumed on this edge.
+                    // Row transitions take no extra cycle; hold the final pixel.
+                    if (pixel_x < bbox_x_end) begin
+                        pixel_x <= pixel_x + 8'd1;
+                    end else if (pixel_y < bbox_y_end) begin
+                        pixel_x <= bbox_x_start;
+                        pixel_y <= pixel_y + 8'd1;
+                    end
+                end
+                NEXT_TRIANGLE: begin
+                    if (triangle_idx != ntriangle - 16'd1) begin
+                        triangle_idx <= triangle_idx + 16'd1;
+                        triangle_base <= triangle_base + 20'd3;
                     end
                 end
                 default: begin

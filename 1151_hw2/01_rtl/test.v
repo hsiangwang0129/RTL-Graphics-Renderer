@@ -55,6 +55,24 @@ module test;
     reg [31:0] expected_screen_y [0:MAX_VERTICES-1];
     reg check_vertices;
     integer vertex_write_count;
+    localparam MAX_TRIANGLES = 65535;
+    reg [31:0] original_index [0:3*MAX_TRIANGLES-1];
+    integer checked_triangles;
+    integer total_scan_pixels;
+    integer total_covered_samples;
+    integer index_capture_count;
+    integer tri_coord_capture_count;
+    integer tri_read_phase;  // 0: ADDR, 1: WAIT, 2: CAPTURE
+    integer scan_init_count;
+    integer scan_pixel_count;
+    integer scan_expected_count;
+    integer scan_covered_count;
+    integer scan_x_start, scan_x_end, scan_y_start, scan_y_end;
+    // One-edge delay from a candidate to the SRAM's write-consumption edge.
+    reg frame_expected_we;
+    reg [19:0] frame_expected_addr;
+    integer frame_write_count;
+    reg [31:0] expected_frame [0:FRAME_WORDS-1];
 
     core dut (
         .clk     (clk),
@@ -117,6 +135,37 @@ module test;
                     vertex_write_count,
                     3*(vertex_write_count/2) + vertex_write_count%2, addrv);
             vertex_write_count = vertex_write_count + 1;
+        end
+    end
+
+    // At each capture edge rdatai must already contain the requested index.
+    // Count logical captures, not SRAM read cycles (we=0 reads every cycle).
+    always @(posedge clk) begin
+        if (check_vertices && (rstn === 1'b1)) begin
+            // Check the previous candidate before queuing the current one.
+            check_frame_write;
+            frame_expected_we = 1'b0;
+            if (wei !== 1'b0)
+                $fatal(1, "FAIL: index SRAM must remain read-only, wei=%b", wei);
+            if ((dut.state !== dut.PIXEL_SCAN) && (dut.pixel_covered !== 1'b0))
+                $fatal(1, "FAIL: pixel_covered asserted outside PIXEL_SCAN");
+            if (finish !== (dut.state == dut.HOLD))
+                $fatal(1, "FAIL: finish must assert only upon entering terminal HOLD");
+            if (finish && (checked_triangles != ((nvertex != 0) ? ntriangle : 0)))
+                $fatal(1, "FAIL: finish before all triangles completed");
+            case (dut.state)
+                dut.READ_I_ADDR: prepare_triangle_check;
+                dut.NEXT_TRIANGLE: check_triangle_complete;
+                dut.READ_I_CAPTURE: check_index_response(0);
+                dut.READ_J_CAPTURE: check_index_response(1);
+                dut.READ_K_CAPTURE: check_index_response(2);
+                dut.READ_TRI_ADDR: check_triangle_read(0);
+                dut.READ_TRI_WAIT: check_triangle_read(1);
+                dut.READ_TRI_CAPTURE: check_triangle_read(2);
+                dut.PIXEL_INIT: prepare_scan_check;
+                dut.PIXEL_SCAN: check_scan_pixel;
+                default: begin end
+            endcase
         end
     end
 
@@ -193,10 +242,15 @@ module test;
             end
 
             if (finish !== 1'b1) begin
-                $display("ERROR: timed out after %0d rendering cycles", render_cycles);
-                $finish;
+                $fatal(1, "FAIL: timed out after %0d rendering cycles", render_cycles);
             end
 
+            check_golden_frame;
+        end
+    endtask
+
+    task check_golden_frame;
+        begin
             mismatch_count = 0;
             first_mismatch = -1;
             for (i = 0; i < FRAME_WORDS; i = i + 1) begin
@@ -213,7 +267,7 @@ module test;
             if (mismatch_count == 0)
                 $display("PASS: cycles=%0d\n", render_cycles);
             else
-                $display("FAIL: cycles=%0d, mismatches=%0d, first_mismatch_addr=%0d\n",
+                $fatal(1, "FAIL: cycles=%0d, mismatches=%0d, first_mismatch_addr=%0d",
                          render_cycles, mismatch_count, first_mismatch);
         end
     endtask
@@ -238,16 +292,47 @@ module test;
         tb_owns_frame_port = 1'b1;
 
         vertex_write_count = 0;
+        checked_triangles = 0;
+        total_scan_pixels = 0;
+        total_covered_samples = 0;
+        index_capture_count = 0;
+        tri_coord_capture_count = 0;
+        tri_read_phase = 0;
+        scan_init_count = 0;
+        scan_pixel_count = 0;
+        scan_expected_count = 0;
+        scan_covered_count = 0;
+        frame_expected_we = 1'b0;
+        frame_expected_addr = 20'd0;
+        frame_write_count = 0;
         check_vertices = $test$plusargs("CHECK_VERTICES");
+        if (check_vertices)
+            for (integer k = 0; k < FRAME_WORDS; k = k + 1)
+                expected_frame[k] = 32'hFFFFFFFF;
         select_pattern;
         $readmemh(vertex_file, vertex_mem.mem);
         for (integer k = 0; k < 3 * nvertex; k = k + 1)
             original_vertex[k] = vertex_mem.mem[k];
         $readmemh(index_file,  index_mem.mem);
+        if (ntriangle != 0)
+            for (integer k = 0; k < 3*ntriangle; k = k + 1)
+                original_index[k] = index_mem.mem[k];
         $readmemh(matrix_file, matrix_words);
         $readmemh(golden_file, golden);
 
         repeat (2) @(negedge clk);
+        if (check_vertices &&
+            ((dut.tri_i !== 32'd0) || (dut.tri_j !== 32'd0) ||
+             (dut.tri_k !== 32'd0)))
+            $fatal(1, "FAIL: triangle index registers were not reset");
+        if (check_vertices &&
+            ((dut.tri_coord_count !== 3'd0) ||
+             (dut.tri_ix !== 32'd0) || (dut.tri_iy !== 32'd0) ||
+             (dut.tri_jx !== 32'd0) || (dut.tri_jy !== 32'd0) ||
+             (dut.tri_kx !== 32'd0) || (dut.tri_ky !== 32'd0)))
+            $fatal(1, "FAIL: triangle coordinate registers/counter were not reset");
+        if (check_vertices && ({dut.pixel_x, dut.pixel_y} !== 16'd0))
+            $fatal(1, "FAIL: pixel scan registers were not reset");
         rstn = 1'b1;
 
         clear_frame_memory;
@@ -303,6 +388,19 @@ module test;
         end
     endfunction
 
+    function automatic [31:0] ref_edge(
+        input [31:0] ax, ay, bx, by, px, py
+    );
+        reg [31:0] dx, dy, px_offset, py_offset;
+        begin
+            dx = ref_sub(bx, ax);
+            dy = ref_sub(by, ay);
+            px_offset = ref_sub(px, ax);
+            py_offset = ref_sub(py, ay);
+            ref_edge = ref_sub(ref_mul(dx, py_offset), ref_mul(dy, px_offset));
+        end
+    endfunction
+
     function automatic [31:0] ref_dot4(
         input [31:0] a0, a1, a2, a3,
         input [31:0] b0, b1, b2, b3
@@ -328,6 +426,281 @@ module test;
             if (actual !== expected)
                 $fatal(1, "FAIL: vertex=%0d %s expected=%h actual=%h",
                     idx, name, expected, actual);
+        end
+    endtask
+
+    task prepare_triangle_check;
+        begin
+            if ((checked_triangles >= ntriangle) ||
+                (dut.triangle_idx !== checked_triangles) ||
+                (dut.triangle_base !== 3*checked_triangles))
+                $fatal(1, "FAIL: triangle iteration expected=%0d actual=%0d base=%0d",
+                    checked_triangles, dut.triangle_idx, dut.triangle_base);
+            index_capture_count = 0;
+            tri_coord_capture_count = 0;
+            tri_read_phase = 0;
+            scan_init_count = 0;
+            scan_pixel_count = 0;
+            scan_expected_count = 0;
+            scan_covered_count = 0;
+        end
+    endtask
+
+    task automatic check_index_response(input integer slot);
+        begin
+            if ((nvertex == 0) || (ntriangle == 0))
+                $fatal(1, "FAIL: index capture without a vertex/triangle input");
+            if (vertex_write_count !== 2*nvertex)
+                $fatal(1, "FAIL: triangle read started before all vertices were written");
+            if ((index_capture_count !== slot) || (addri !== 3*checked_triangles + slot))
+                $fatal(1, "FAIL: triangle capture slot=%0d count=%0d addr=%0d",
+                    slot, index_capture_count, addri);
+            if (rdatai !== original_index[3*checked_triangles + slot])
+                $fatal(1, "FAIL: triangle index response slot=%0d expected=%h actual=%h",
+                    slot, original_index[3*checked_triangles + slot], rdatai);
+            index_capture_count = index_capture_count + 1;
+        end
+    endtask
+
+    // Observe pre-NBA values on the same rising edge as the DUT and SRAM.
+    // ADDR presents its new address after this edge. WAIT consumes that address;
+    // only CAPTURE may use the response produced by the WAIT edge.
+    task automatic check_triangle_read(input integer phase);
+        integer vertex_id;
+        integer expected_addr;
+        reg [31:0] expected_coord;
+        begin
+            if ((nvertex == 0) || (ntriangle == 0) ||
+                (vertex_write_count !== 2*nvertex) || (index_capture_count !== 3))
+                $fatal(1, "FAIL: triangle coordinate read before vertices/indices are ready");
+            if ((tri_coord_capture_count >= 6) || (tri_read_phase !== phase))
+                $fatal(1, "FAIL: triangle read sequence phase=%0d expected_phase=%0d captures=%0d",
+                    phase, tri_read_phase, tri_coord_capture_count);
+            if (dut.tri_coord_count !== tri_coord_capture_count)
+                $fatal(1, "FAIL: triangle coordinate counter phase=%0d expected=%0d actual=%0d",
+                    phase, tri_coord_capture_count, dut.tri_coord_count);
+            if ((wev !== 1'b0) || (wei !== 1'b0) || (wef !== 1'b0))
+                $fatal(1, "FAIL: SRAM write enabled during triangle coordinate read");
+
+            // Derive the source from the input snapshot, not DUT selection logic.
+            vertex_id = original_index[3*checked_triangles + tri_coord_capture_count/2];
+            if ((vertex_id < 0) || (vertex_id >= nvertex))
+                $fatal(1, "FAIL: reference triangle index outside vertex range");
+            expected_addr = 3*vertex_id + tri_coord_capture_count%2;
+            if ((phase != 0) && (addrv !== expected_addr))
+                $fatal(1, "FAIL: triangle coordinate address slot=%0d expected=%0d actual=%0d",
+                    tri_coord_capture_count, expected_addr, addrv);
+
+            if (phase == 2) begin
+                if (tri_coord_capture_count%2 == 0)
+                    expected_coord = expected_screen_x[vertex_id];
+                else
+                    expected_coord = expected_screen_y[vertex_id];
+                check_word(vertex_id, $sformatf("triangle coordinate response slot=%0d",
+                    tri_coord_capture_count), rdatav, expected_coord);
+                tri_coord_capture_count = tri_coord_capture_count + 1;
+                tri_read_phase = 0;
+            end else begin
+                tri_read_phase = phase + 1;
+            end
+        end
+    endtask
+
+    // Observe outputs before NBA updates, exactly when SRAM consumes them.
+    task check_frame_write;
+        begin
+            if (wef !== frame_expected_we)
+                $fatal(1, "FAIL: frame write enable expected=%b actual=%b",
+                    frame_expected_we, wef);
+            if (frame_expected_we) begin
+                if (tb_owns_frame_port || (addrf !== frame_expected_addr) ||
+                    (wdataf !== 32'h000080FF))
+                    $fatal(1, "FAIL: frame write #%0d expected addr=%0d color=000080ff actual addr=%0d color=%h",
+                        frame_write_count, frame_expected_addr, addrf, wdataf);
+                frame_write_count = frame_write_count + 1;
+            end
+        end
+    endtask
+
+    // Check traversal independently of bbox construction: snapshot the registered
+    // bounds, then derive each expected coordinate from its ordinal (div/mod).
+    task prepare_scan_check;
+        begin
+            scan_init_count = scan_init_count + 1;
+            if ((scan_init_count != 1) ||
+                (^{dut.bbox_outside, dut.bbox_x_start, dut.bbox_x_end,
+                   dut.bbox_y_start, dut.bbox_y_end} === 1'bx))
+                $fatal(1, "FAIL: repeated scan initialization or unknown bbox");
+            if ((wev !== 1'b0) || (wef !== 1'b0) || (finish !== 1'b0))
+                $fatal(1, "FAIL: unexpected write/finish at PIXEL_INIT");
+            scan_x_start = dut.bbox_x_start;
+            scan_x_end = dut.bbox_x_end;
+            scan_y_start = dut.bbox_y_start;
+            scan_y_end = dut.bbox_y_end;
+            if (dut.bbox_outside) begin
+                scan_expected_count = 0;
+            end else begin
+                if ((width == 0) || (height == 0) ||
+                    (scan_x_start > scan_x_end) || (scan_y_start > scan_y_end) ||
+                    (scan_x_end >= width) || (scan_y_end >= height))
+                    $fatal(1, "FAIL: invalid bbox scan bounds");
+                scan_expected_count = (scan_x_end - scan_x_start + 1) *
+                                      (scan_y_end - scan_y_start + 1);
+            end
+        end
+    endtask
+
+    task automatic check_pixel_coverage(input integer x, y);
+        reg [31:0] ix, iy, jx, jy, kx, ky;
+        reg [31:0] sample_x, sample_y;
+        reg [31:0] area2, ijp, jkp, kip;
+        reg expected_covered;
+        begin
+            // Use saved input indices and independent vertex results, not DUT
+            // triangle registers, to calculate the expected area/edge values.
+            ix = expected_screen_x[original_index[3*checked_triangles + 0]];
+            iy = expected_screen_y[original_index[3*checked_triangles + 0]];
+            jx = expected_screen_x[original_index[3*checked_triangles + 1]];
+            jy = expected_screen_y[original_index[3*checked_triangles + 1]];
+            kx = expected_screen_x[original_index[3*checked_triangles + 2]];
+            ky = expected_screen_y[original_index[3*checked_triangles + 2]];
+            sample_x = ref_add(ref_uint(x), 32'h3F000000);
+            sample_y = ref_add(ref_uint(y), 32'h3F000000);
+            area2 = ref_edge(ix, iy, jx, jy, kx, ky);
+            ijp = ref_edge(ix, iy, jx, jy, sample_x, sample_y);
+            jkp = ref_edge(jx, jy, kx, ky, sample_x, sample_y);
+            kip = ref_edge(kx, ky, ix, iy, sample_x, sample_y);
+            expected_covered =
+                (($bitstoshortreal(area2) > 0.0) &&
+                 ($bitstoshortreal(ijp) >= 0.0) &&
+                 ($bitstoshortreal(jkp) >= 0.0) &&
+                 ($bitstoshortreal(kip) >= 0.0)) ||
+                (($bitstoshortreal(area2) < 0.0) &&
+                 ($bitstoshortreal(ijp) <= 0.0) &&
+                 ($bitstoshortreal(jkp) <= 0.0) &&
+                 ($bitstoshortreal(kip) <= 0.0));
+            check_word(-1, "triangle twice-area", dut.tri_area2, area2);
+            check_word(-1, "edge ijp", dut.edge_value[0], ijp);
+            check_word(-1, "edge jkp", dut.edge_value[1], jkp);
+            check_word(-1, "edge kip", dut.edge_value[2], kip);
+            if (dut.pixel_covered !== expected_covered)
+                $fatal(1, "FAIL: pixel (%0d,%0d) coverage expected=%b actual=%b",
+                    x, y, expected_covered, dut.pixel_covered);
+            frame_expected_we = expected_covered;
+            if (expected_covered) begin
+                scan_covered_count = scan_covered_count + 1;
+                frame_expected_addr = 256*y + x;
+                expected_frame[256*y + x] = 32'h000080FF;
+            end
+        end
+    endtask
+
+    task check_scan_pixel;
+        integer row_width;
+        integer expected_x, expected_y;
+        begin
+            if ((scan_init_count != 1) || (scan_pixel_count >= scan_expected_count))
+                $fatal(1, "FAIL: extra scan pixel or scan of outside bbox");
+            row_width = scan_x_end - scan_x_start + 1;
+            expected_x = scan_x_start + scan_pixel_count % row_width;
+            expected_y = scan_y_start + scan_pixel_count / row_width;
+            if ((dut.pixel_x !== expected_x) || (dut.pixel_y !== expected_y))
+                $fatal(1, "FAIL: scan #%0d expected (%0d,%0d), actual (%0d,%0d)",
+                    scan_pixel_count, expected_x, expected_y, dut.pixel_x, dut.pixel_y);
+            check_word(-1, "pixel x integer-to-FP32", dut.pixel_x_fp,
+                ref_uint(expected_x));
+            check_word(-1, "pixel y integer-to-FP32", dut.pixel_y_fp,
+                ref_uint(expected_y));
+            check_word(-1, "pixel center x", dut.pixel_center_x,
+                ref_add(ref_uint(expected_x), 32'h3F000000));
+            check_word(-1, "pixel center y", dut.pixel_center_y,
+                ref_add(ref_uint(expected_y), 32'h3F000000));
+            check_pixel_coverage(expected_x, expected_y);
+            if ((wev !== 1'b0) || (finish !== 1'b0))
+                $fatal(1, "FAIL: unexpected vertex write/finish during candidate scan");
+            scan_pixel_count = scan_pixel_count + 1;
+        end
+    endtask
+
+    task check_scan_complete;
+        begin
+            if (scan_init_count != ((nvertex != 0) && (ntriangle != 0)))
+                $fatal(1, "FAIL: missing/unexpected PIXEL_INIT");
+            if (scan_pixel_count != scan_expected_count)
+                $fatal(1, "FAIL: scan count expected=%0d actual=%0d",
+                    scan_expected_count, scan_pixel_count);
+            if ((scan_expected_count > 0) &&
+                ((dut.pixel_x !== scan_x_end) || (dut.pixel_y !== scan_y_end)))
+                $fatal(1, "FAIL: final scan coordinates did not hold at endpoint");
+        end
+    endtask
+
+    task check_rendered_frame;
+        integer addr;
+        begin
+            if ((frame_write_count != total_covered_samples) ||
+                (frame_expected_we !== 1'b0) || (wef !== 1'b0))
+                $fatal(1, "FAIL: frame writes expected=%0d actual=%0d or pending write not drained",
+                    total_covered_samples, frame_write_count);
+            for (addr = 0; addr < FRAME_WORDS; addr = addr + 1)
+                if (frame_mem.mem[addr] !== expected_frame[addr])
+                    $fatal(1, "FAIL: rendered frame[%0d] expected=%h actual=%h",
+                        addr, expected_frame[addr], frame_mem.mem[addr]);
+            if (checked_triangles != ((nvertex != 0) ? ntriangle : 0))
+                $fatal(1, "FAIL: completed triangles expected=%0d actual=%0d",
+                    (nvertex != 0) ? ntriangle : 0, checked_triangles);
+            if ((checked_triangles > 0) &&
+                ((dut.triangle_idx !== ntriangle-1) ||
+                 (dut.triangle_base !== 3*(ntriangle-1))))
+                $fatal(1, "FAIL: incorrect final triangle index/base");
+            for (addr = 0; addr < 3*ntriangle; addr = addr + 1)
+                if (index_mem.mem[addr] !== original_index[addr])
+                    $fatal(1, "FAIL: index SRAM changed at %0d", addr);
+            $display("PASS: all %0d triangles, %0d candidate pixels, %0d covered samples/writes",
+                checked_triangles, total_scan_pixels, total_covered_samples);
+            $display("PASS: Frame SRAM reference image (65536 pixels checked)");
+        end
+    endtask
+
+    // Called on the edge that drains the last candidate's Frame write.
+    task check_triangle_complete;
+        integer slot, vertex_id;
+        begin
+            if ((checked_triangles >= ntriangle) ||
+                (dut.triangle_idx !== checked_triangles) ||
+                (dut.triangle_base !== 3*checked_triangles) ||
+                (index_capture_count !== 3) || (tri_coord_capture_count !== 6) ||
+                (tri_read_phase !== 0) || (dut.tri_coord_count !== 3'd5))
+                $fatal(1, "FAIL: incomplete triangle %0d", checked_triangles);
+            check_word(-1, "triangle index i", dut.tri_i, original_index[3*checked_triangles]);
+            check_word(-1, "triangle index j", dut.tri_j, original_index[3*checked_triangles+1]);
+            check_word(-1, "triangle index k", dut.tri_k, original_index[3*checked_triangles+2]);
+            for (slot = 0; slot < 3; slot = slot + 1) begin
+                vertex_id = original_index[3*checked_triangles+slot];
+                case (slot)
+                    0: begin
+                        check_word(vertex_id, "triangle ix", dut.tri_ix, expected_screen_x[vertex_id]);
+                        check_word(vertex_id, "triangle iy", dut.tri_iy, expected_screen_y[vertex_id]);
+                    end
+                    1: begin
+                        check_word(vertex_id, "triangle jx", dut.tri_jx, expected_screen_x[vertex_id]);
+                        check_word(vertex_id, "triangle jy", dut.tri_jy, expected_screen_y[vertex_id]);
+                    end
+                    2: begin
+                        check_word(vertex_id, "triangle kx", dut.tri_kx, expected_screen_x[vertex_id]);
+                        check_word(vertex_id, "triangle ky", dut.tri_ky, expected_screen_y[vertex_id]);
+                    end
+                endcase
+            end
+            check_scan_complete;
+            total_scan_pixels = total_scan_pixels + scan_pixel_count;
+            total_covered_samples = total_covered_samples + scan_covered_count;
+            if (frame_write_count != total_covered_samples)
+                $fatal(1, "FAIL: triangle %0d did not drain its last write", checked_triangles);
+            checked_triangles = checked_triangles + 1;
+            if ((checked_triangles == 1) || (checked_triangles == ntriangle) ||
+                (checked_triangles % 1000 == 0))
+                $display("Checked triangle %0d/%0d", checked_triangles, ntriangle);
         end
     endtask
 
@@ -419,10 +792,10 @@ module test;
             checked_vertices = 0;
             vertex_cycles = 0;
             // Starts after matrix transmission, so frame initialization is excluded.
-            cycle_limit = 32 * nvertex + 100;
-            $display("Checking all %0d vertices (not the final frame)", nvertex);
+            cycle_limit = MAX_RENDER_CYCLES;
+            $display("Checking all %0d vertices, all triangles and the full-scene golden", nvertex);
 
-            while ((dut.state !== dut.HOLD) && (vertex_cycles < cycle_limit)) begin
+            while ((finish !== 1'b1) && (vertex_cycles < cycle_limit)) begin
                 @(negedge clk);
                 vertex_cycles = vertex_cycles + 1;
                 if (dut.state === dut.NEXT_VERTEX) begin
@@ -439,8 +812,9 @@ module test;
                 end
             end
 
-            if (dut.state !== dut.HOLD)
-                $fatal(1, "FAIL: vertex stage timed out after %0d cycles", vertex_cycles);
+            if ((finish !== 1'b1) || (dut.state !== dut.HOLD))
+                $fatal(1, "FAIL: rendering timed out after %0d cycles", vertex_cycles);
+            render_cycles = vertex_cycles;
             if ((checked_vertices !== nvertex) || (vertex_write_count !== 2*nvertex))
                 $fatal(1, "FAIL: checked=%0d expected=%0d writes=%0d expected_writes=%0d",
                     checked_vertices, nvertex, vertex_write_count, 2*nvertex);
@@ -454,10 +828,12 @@ module test;
                 check_word(-1, $sformatf("matrix_buf[%0d]", j),
                     dut.matrix_buf[j], matrix_words[j]);
 
-            // Ensure HOLD remains stable and no further SRAM writes occur.
+            // NEXT_TRIANGLE has drained the final write before finish.
+            // Require finish to stay high and all write ports to remain idle.
             repeat (2) begin
                 @(negedge clk);
                 if ((dut.state !== dut.HOLD) || (wev !== 1'b0) ||
+                    (wei !== 1'b0) || (wef !== 1'b0) || (finish !== 1'b1) ||
                     (vertex_write_count !== 2*nvertex))
                     $fatal(1, "FAIL: unstable HOLD or repeated vertex write");
             end
@@ -473,6 +849,8 @@ module test;
             $display("vertices=%0d writes=%0d cycles=%0d final_idx=%0d final_base=%0d",
                 checked_vertices, vertex_write_count, vertex_cycles,
                 dut.vertex_idx, dut.vertex_base);
+            check_rendered_frame;
+            check_golden_frame;
         end
     endtask
 endmodule
