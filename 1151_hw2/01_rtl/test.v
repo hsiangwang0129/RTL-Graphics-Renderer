@@ -154,6 +154,11 @@ module test;
             if (finish && (checked_triangles != ((nvertex != 0) ? ntriangle : 0)))
                 $fatal(1, "FAIL: finish before all triangles completed");
             case (dut.state)
+                dut.READ_X_ADDR: check_vertex_read(0);
+                dut.READ_X_WAIT: check_vertex_read(1);
+                dut.READ_X_CAPTURE: check_vertex_read(2);
+                dut.READ_Y_CAPTURE: check_vertex_read(3);
+                dut.READ_Z_CAPTURE: check_vertex_read(4);
                 dut.READ_I_ADDR: prepare_triangle_check;
                 dut.NEXT_TRIANGLE: check_triangle_complete;
                 dut.READ_I_WAIT: check_index_address(0);
@@ -450,6 +455,29 @@ module test;
             scan_pixel_count = 0;
             scan_expected_count = 0;
             scan_covered_count = 0;
+        end
+    endtask
+
+    // Raw x/y/z requests overlap their responses. Check the address consumed
+    // by SRAM and the older response captured by Core independently, pre-NBA.
+    task automatic check_vertex_read(input integer phase);
+        integer base;
+        integer expected_addr;
+        begin
+            base = 3*dut.vertex_idx;
+            if ((dut.vertex_idx >= nvertex) || (dut.vertex_base !== base) ||
+                (vertex_write_count !== 2*dut.vertex_idx) || (wev !== 1'b0))
+                $fatal(1, "FAIL: raw vertex read phase=%0d idx=%0d base=%0d writes=%0d wev=%b",
+                    phase, dut.vertex_idx, dut.vertex_base, vertex_write_count, wev);
+            if (phase != 0) begin
+                expected_addr = base + ((phase == 1) ? 0 : (phase == 2) ? 1 : 2);
+                if (addrv !== expected_addr)
+                    $fatal(1, "FAIL: raw vertex request phase=%0d expected addr=%0d actual=%0d",
+                        phase, expected_addr, addrv);
+            end
+            if (phase >= 2)
+                check_word(dut.vertex_idx, $sformatf("raw response slot %0d", phase-2),
+                    rdatav, original_vertex[base+phase-2]);
         end
     endtask
 
