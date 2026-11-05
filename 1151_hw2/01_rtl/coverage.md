@@ -50,10 +50,12 @@ coverage 開始以前，目前實作先完成所有頂點的 view、projection�
 
 原始 vertex 的 x／y／z 已使用五拍連續讀取；合併 screen 寫出與頂點交接後，每個頂點包含轉換與寫回共 11 拍。讀取排程見 [optimize_read_xyz.md](optimize_read_xyz.md)，交接時序見 [optimize_handoff_states.md](optimize_handoff_states.md)。
 
+三角形組裝已加入可調容量的 screen-coordinate cache。預設 65,536 格，保留所有合法頂點；較小容量使用精確 LRU。每個頂點 hit 為 1 拍，miss 則以 4 拍連續取得 x/y 並填入 cache。容量、資料路徑與實測見 [optimize_screen_cache.md](optimize_screen_cache.md)。沒有預取下一個三角形，也沒有修改 FP coverage 算術。
+
 ```mermaid
 flowchart TD
     V[所有頂點轉換與寫回完成] --> I[讀三個 index：i / j / k]
-    I --> C[讀六個 screen 座標：ix / iy / jx / jy / kx / ky]
+    I --> C[依序查三個頂點：hit 取 x/y，miss 讀 SRAM 並填入 cache]
     C --> B[BBOX_CAPTURE：保存 bbox、判斷 outside 並載入起點]
     B -->|bbox 在畫面外| N[NEXT_TRIANGLE]
     B -->|有候選範圍| S[PIXEL_SCAN：採用目前 pixel 的 coverage]
@@ -92,22 +94,22 @@ READ_I_ADDR → READ_I_WAIT → READ_I_CAPTURE → READ_J_CAPTURE → READ_K_CAP
 
 ### 3.2 六個 screen 座標
 
-拿到三個 index 後，重複六次：
+拿到三個 index 後，依序處理 i、j、k，每次一起取得 x/y：
 
 ```text
-READ_TRI_ADDR → READ_TRI_WAIT → READ_TRI_CAPTURE
+hit： READ_TRI_ADDR → 下一個頂點，或 BBOX_CAPTURE
+miss：READ_TRI_ADDR → READ_TRI_WAIT → READ_TRI_CAPTURE → READ_TRI_Y_CAPTURE
 ```
 
-| `tri_coord_count` | Vertex SRAM word 地址 | 保存到 |
-|---|---|---|
-| 0 | `3*tri_i` | `tri_ix` |
-| 1 | `3*tri_i + 1` | `tri_iy` |
-| 2 | `3*tri_j` | `tri_jx` |
-| 3 | `3*tri_j + 1` | `tri_jy` |
-| 4 | `3*tri_k` | `tri_kx` |
-| 5 | `3*tri_k + 1` | `tri_ky` |
+| `tri_coord_count` | 頂點 | miss 的 x/y 地址 | 保存到 |
+|---|---|---|---|
+| 0 | i | `3*tri_i`、`3*tri_i+1` | `tri_ix/iy` |
+| 2 | j | `3*tri_j`、`3*tri_j+1` | `tri_jx/jy` |
+| 4 | k | `3*tri_k`、`3*tri_k+1` | `tri_kx/ky` |
 
-`READ_K_CAPTURE` 將計數器準備為 0；每次座標 capture 後推進，讀完第 5 筆才進入 `BBOX_CAPTURE`。這個階段只需要二維 screen x/y。
+`READ_K_CAPTURE` 將計數器準備為 0；每次取得一對座標後推進到 2、4，最後設為 5 表示完整取得六個座標。hit 同拍保存兩個座標；miss 在 WAIT 送出 y 地址、CAPTURE 保存 x 暫存值、Y_CAPTURE 保存完整座標並填入 cache。這個階段只需要二維 screen x/y。
+
+Cache 由空開始，不在頂點轉換階段預填。查詢表依 16-bit 頂點編號找 slot，再檢查 slot 是否已配置、tag 是否吻合；stale 查詢表項目不會直接視為 hit。LRU 用雙向鏈結紀錄使用順序，hit／替換時只更新相鄰連結。
 
 ## 4. Bbox：縮小搜尋範圍
 
@@ -416,15 +418,18 @@ finish <= (next_state == HOLD);
 | 工作 | cycles |
 |---|---:|
 | 三個 index，連續送地址與擷取 | 5 |
-| 六個座標，各 ADDR / WAIT / CAPTURE | 18 |
+| 三個頂點的 cache lookup | 3 |
+| 每個 miss 額外等待、擷取 x/y | `3 * M` |
 | BBOX_CAPTURE，含起點初始化 | 1 |
 | NEXT_TRIANGLE，含最後寫入收尾 | 1 |
 | 候選 pixel 掃描 | 每個 1 拍 |
-| 合計 | `25 + Nscan` |
+| 合計 | `10 + 3*M + Nscan` |
 
 有效 bbox 的 `Nscan=(x_end-x_start+1)*(y_end-y_start+1)`；完全在畫面外則為 0。pixel 中心轉換、三條 edge 計算與符號判斷沒有額外 state 開銷。
 
-頂點的五拍讀取與交接合併也已實作，每個 vertex 共 11 拍。對一般非空輸入，目前 TB 從矩陣傳輸結束後計數，總成本為 `11*nvertex + 25*ntriangle + ΣNscan + 1`。`NEXT_TRIANGLE` 保留最後 Frame 寫入提交的工作。
+`M` 是這個三角形的 miss 次數（0～3），因此全 hit 為 `10+Nscan` 拍、全 miss 為 `19+Nscan` 拍。停用 cache 時仍保留四拍 x/y 連續讀取，可獨立量測讀取排程與 cache 的收益。
+
+頂點仍為 11 拍。對一般非空輸入，目前 TB 計數為 `11*nvertex + 10*ntriangle + 3*總miss + ΣNscan + 1`；相對交接合併版，節省 `6*ntriangle + 3*總hit`。`NEXT_TRIANGLE` 保留最後 Frame 寫入提交的工作。
 
 既有本機驗證使用 C native FP32 VPI 搭配 DW 行為替身，執行完整 RTL 與 SRAM：公開 p1–p4 已逐一比對完整 65,536 個 Frame pixels；候選點、寫入、全三角形迭代與 finish 也有階段檢查，另有空場景、繞向、退化、邊界尺寸與最大三角形數等 directed tests。這些結果不等於已跑過正式 Synopsys DW 模型、hidden patterns、SpyGlass 或合成時序；細節與數據統一記錄於 [testbench.md](testbench.md)。
 
@@ -441,12 +446,12 @@ finish <= (next_state == HOLD);
 | index 優化前：每三角形 27 拍讀 index 與座標 | 866,970 cycles，原版 FSM 成本 |
 | index 五拍優化後：每三角形 23 拍讀 index 與座標 | 738,530 cycles，本次 FSM 成本 |
 
-bbox、三條邊平行、每拍一個候選點，以及三個 index 的五拍連續讀取已實作。index 優化每個三角形節省 4 拍；以下方向中，六個座標的連續讀取與其他項目仍待實作：
+bbox、三條邊平行、每拍一個候選點、index 五拍讀取，以及 screen x/y 成對四拍讀取與 cache 均已實作。後續仍可評估：
 
-1. **繼續優化 SRAM 讀取。** index 已從 9 拍減為 5 拍，六個座標仍各走三拍，目前三角形讀取共 23 拍。下一步可將座標讀取改為連續送地址、依同步延遲擷取資料；也可在畫目前三角形時預取下一個，需要額外暫存器與控制。
+1. **預取下一個三角形。** 目前三個頂點依序查 cache，miss 時 x/y 連續讀取。可在掃描目前三角形時，背景取得下一個的 index 與座標，需要兩組暫存器與額外控制。
 2. **快取轉換後的頂點。** 相鄰三角形可能共用頂點，快取 screen x/y 可減少 Vertex SRAM 重讀；需評估大小、替換方式與讀取埠數。
 3. **多 pixel 平行。** 每拍計算多個候選點可能縮短掃描，但 Frame SRAM 每拍只能寫一筆，必須安排緩衝與寫入排程，不能只增加 edge 單元就假設 cycles 等比例下降。
-4. **覆蓋 bitmap。** 所有 covered pixel 顏色相同，可考慮記錄已覆蓋位置來避免重複寫入；bitmap 本身的存取與維護也有成本。不能依討論中尚未獲答覆的假設，直接省略剩下所有三角形。
+4. **覆蓋 bitmap。** 所有 covered pixel 顏色相同，可考慮記錄已覆蓋位置來避免重複寫入；bitmap 本身的存取與維護也有成本。最新 Q51 允許自行設計演算法並省略計算，仍需依合法輸入與已完成結果證明最終 Frame 不變，不能辨識特定 pattern 或硬編 golden。
 5. **減少重複算術。** 可考慮預先保存邊差值、主面積方向，或增量更新 edge value；這可能節省硬體或縮短路徑，未必直接減少 cycles。尤其累加、fixed-point 或改變 FP32 運算順序可能改變邊界判斷，須重新逐像素比對。
 
 目前 bbox 已大幅減少候選點，讀取的固定開銷因此相當顯著。後續可先評估 SRAM 排程，再決定是否投入更多平行 coverage 單元。

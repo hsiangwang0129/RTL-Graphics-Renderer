@@ -1,4 +1,7 @@
-module core (
+module core #(
+    parameter SCREEN_CACHE_ENTRIES = 65536,
+    parameter SCREEN_CACHE_ENABLE = 1
+) (
     input             clk,
     input             rstn,
     input      [7:0]  width,
@@ -46,6 +49,7 @@ module core (
     localparam BBOX_CAPTURE    = 6'd32;
     localparam PIXEL_SCAN      = 6'd34;
     localparam NEXT_TRIANGLE   = 6'd35;
+    localparam READ_TRI_Y_CAPTURE = 6'd36;
 
     // ===== Constants =====
     localparam [31:0] FP_ONE  = 32'h3F800000;  // Homogeneous coordinate w = 1
@@ -130,8 +134,27 @@ module core (
     reg [31:0] tri_kx, tri_ky;
     reg [2:0]  tri_coord_count;
     reg [2:0] next_tri_coord_count;
-    reg [31:0] bbox_min_x, bbox_max_x;
-    reg [31:0] bbox_min_y, bbox_max_y;
+    reg [31:0] tri_miss_x;
+    wire [31:0] tri_vertex_id = (tri_coord_count == 3'd0) ? tri_i :
+        (tri_coord_count == 3'd2) ? tri_j : tri_k;
+    wire tri_cache_hit;
+    wire [31:0] tri_cache_x, tri_cache_y;
+
+    generate
+        if (SCREEN_CACHE_ENABLE) begin : g_screen_cache
+            screen_vertex_cache #(.ENTRIES(SCREEN_CACHE_ENTRIES)) u_cache (
+                .clk(clk), .rstn(rstn),
+                .lookup_en(state == READ_TRI_ADDR), .lookup_tag(tri_vertex_id[15:0]),
+                .hit(tri_cache_hit), .x(tri_cache_x), .y(tri_cache_y),
+                .fill_en(state == READ_TRI_Y_CAPTURE),
+                .fill_x(tri_miss_x), .fill_y(rdatav)
+            );
+        end else begin : g_no_screen_cache
+            assign tri_cache_hit = 1'b0;
+            assign tri_cache_x = 32'd0;
+            assign tri_cache_y = 32'd0;
+        end
+    endgenerate
     reg        bbox_outside;
     wire        tri_ix_lt_jx;
     wire [31:0] min_ij_x;
@@ -891,9 +914,13 @@ module core (
 
         if (state == READ_K_CAPTURE)
             next_tri_coord_count = 3'd0;
-        else if ((state == READ_TRI_CAPTURE) &&
-                (tri_coord_count < 3'd5))
-            next_tri_coord_count = tri_coord_count + 3'd1;
+        else if (((state == READ_TRI_ADDR) && tri_cache_hit) ||
+                 (state == READ_TRI_Y_CAPTURE)) begin
+            if (tri_coord_count == 3'd4)
+                next_tri_coord_count = 3'd5;
+            else
+                next_tri_coord_count = tri_coord_count + 3'd2;
+        end
     end
 
     always @(posedge clk or negedge rstn) begin
@@ -960,10 +987,18 @@ module core (
             READ_I_CAPTURE: next_state = READ_J_CAPTURE;
             READ_J_CAPTURE: next_state = READ_K_CAPTURE;
             READ_K_CAPTURE: next_state = READ_TRI_ADDR;
-            READ_TRI_ADDR: next_state = READ_TRI_WAIT;
+            READ_TRI_ADDR: begin
+                if (!tri_cache_hit)
+                    next_state = READ_TRI_WAIT;
+                else if (tri_coord_count == 3'd4)
+                    next_state = BBOX_CAPTURE;
+                else
+                    next_state = READ_TRI_ADDR;
+            end
             READ_TRI_WAIT: next_state = READ_TRI_CAPTURE;
-            READ_TRI_CAPTURE: begin
-                if(tri_coord_count == 3'd5)
+            READ_TRI_CAPTURE: next_state = READ_TRI_Y_CAPTURE;
+            READ_TRI_Y_CAPTURE: begin
+                if (tri_coord_count == 3'd4)
                     next_state = BBOX_CAPTURE;
                 else
                     next_state = READ_TRI_ADDR;
@@ -1029,6 +1064,7 @@ module core (
             tri_i        <= 32'd0;
             tri_j        <= 32'd0;
             tri_k        <= 32'd0;
+            tri_miss_x   <= 32'd0;
             vertex_idx   <= 16'd0;
             vertex_base  <= 20'd0;
             triangle_idx <= 16'd0;
@@ -1046,10 +1082,6 @@ module core (
             tri_jy       <= 32'd0;
             tri_kx       <= 32'd0;
             tri_ky       <= 32'd0;
-            bbox_min_x <= 32'd0;
-            bbox_max_x <= 32'd0;
-            bbox_min_y <= 32'd0;
-            bbox_max_y <= 32'd0;
             bbox_outside <= 1'b0;
             bbox_x_start <= 8'd0;
             bbox_x_end   <= 8'd0;
@@ -1145,46 +1177,36 @@ module core (
                     tri_k <= rdatai;
                 end
                 READ_TRI_ADDR: begin
-                    if(tri_coord_count == 3'd0) begin
-                        addrv <= 3*tri_i;
-                    end else if(tri_coord_count == 3'd1) begin
-                        addrv <= 3*tri_i + 1;
-                    end else if(tri_coord_count == 3'd2) begin
-                        addrv <= 3*tri_j;
-                    end else if(tri_coord_count == 3'd3) begin
-                        addrv <= 3*tri_j + 1;
-                    end else if(tri_coord_count == 3'd4) begin
-                        addrv <= 3*tri_k;
-                    end else if(tri_coord_count == 3'd5) begin
-                        addrv <= 3*tri_k + 1;
+                    if (tri_cache_hit) begin
+                        case (tri_coord_count)
+                            3'd0: begin tri_ix <= tri_cache_x; tri_iy <= tri_cache_y; end
+                            3'd2: begin tri_jx <= tri_cache_x; tri_jy <= tri_cache_y; end
+                            3'd4: begin tri_kx <= tri_cache_x; tri_ky <= tri_cache_y; end
+                            default: begin end
+                        endcase
+                    end else begin
+                        addrv <= 3*tri_vertex_id;
                     end
                     wev   <= 1'b0;
                 end
                 READ_TRI_WAIT: begin
-
+                    // SRAM consumes x now; queue y while x is in flight.
+                    addrv <= 3*tri_vertex_id + 20'd1;
                 end
                 READ_TRI_CAPTURE: begin
-                    if(tri_coord_count == 3'd0) begin
-                        tri_ix <= rdatav;
-                    end else if(tri_coord_count == 3'd1) begin
-                        tri_iy <= rdatav;
-                    end else if(tri_coord_count == 3'd2) begin
-                        tri_jx <= rdatav;
-                    end else if(tri_coord_count == 3'd3) begin
-                        tri_jy <= rdatav;
-                    end else if(tri_coord_count == 3'd4) begin
-                        tri_kx <= rdatav;
-                    end else if(tri_coord_count == 3'd5) begin
-                        tri_ky <= rdatav;
-                    end
-
+                    tri_miss_x <= rdatav;
+                end
+                READ_TRI_Y_CAPTURE: begin
+                    // Capture the pair and fill the cache on this same edge.
+                    case (tri_coord_count)
+                        3'd0: begin tri_ix <= tri_miss_x; tri_iy <= rdatav; end
+                        3'd2: begin tri_jx <= tri_miss_x; tri_jy <= rdatav; end
+                        3'd4: begin tri_kx <= tri_miss_x; tri_ky <= rdatav; end
+                        default: begin end
+                    endcase
                 end
 
                 BBOX_CAPTURE: begin
-                    bbox_min_x <= bbox_min_x_result;
-                    bbox_max_x <= bbox_max_x_result;
-                    bbox_min_y <= bbox_min_y_result;
-                    bbox_max_y <= bbox_max_y_result;
                     bbox_outside <= bbox_outside_result;
                     if (bbox_outside_result) begin
                         bbox_x_start <= 8'd0;

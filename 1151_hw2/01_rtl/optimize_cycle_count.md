@@ -1,10 +1,22 @@
 # Cycle count 優化分析（原版成本）
 
-進度更新：三個 index 與原始 vertex x／y／z 的讀取都已從 9 拍改成 5 拍，分別每個三角形省 4 拍、每個頂點省 4 拍。詳見 [optimize_read_ijk.md](optimize_read_ijk.md) 與 [optimize_read_xyz.md](optimize_read_xyz.md)。六個 triangle screen 座標的連續讀取尚未實作。
+進度更新：三個 index 與原始 vertex x／y／z 的讀取都已從 9 拍改成 5 拍，分別每個三角形省 4 拍、每個頂點省 4 拍。詳見 [optimize_read_ijk.md](optimize_read_ijk.md) 與 [optimize_read_xyz.md](optimize_read_xyz.md)。三角形 screen x/y 已加入四拍成對讀取與可調容量的精確 LRU cache；尚未做下一個 triangle 的預取。
 
 交接合併也已完成：`SCREEN_CAPTURE` 直接送出 x 寫入、`WRITE_DONE` 同拍推進 vertex、`BBOX_CAPTURE` 同拍載入第一個 pixel。每個 vertex 再省 2 拍、每個 triangle 再省 1 拍；詳見 [optimize_handoff_states.md](optimize_handoff_states.md)。`NEXT_TRIANGLE` 仍保留最後 Frame 寫入的提交拍。
 
-目前每個 vertex 為 **11 拍**，每個 triangle 為 **`25 + Nscan` 拍**。一般非空輸入依目前 TB 計數方式：`11 × nvertex + 25 × ntriangle + ΣNscan + 1`。下文保留原始數據與完整規劃，各節的 state 名稱與成本以原版為準。
+目前每個 vertex 為 **11 拍**，每個 triangle 為 **`10 + 3*M + Nscan` 拍**，M 為該三角形的 cache miss 次數。一般非空輸入的 TB 計數：`11*nvertex + 10*ntriangle + 3*總miss + ΣNscan + 1`。預設 cache 65,536 格，所有合法頂點都能保留；選擇依據與工具／數值結果見 [optimize_screen_cache.md](optimize_screen_cache.md)。下文保留原始數據與完整規劃，各節的 state 名稱與成本以原版為準。
+
+本次 cache／screen x/y 成對讀取的實測，以前一版「交接 state 合併版」為基準：
+
+| Pattern | 加入前 cycles | 加入後 cycles | 減少 cycles | 減少比例 |
+|---|---:|---:|---:|---:|
+| p1 | 62,590 | 51,478 | 11,112 | 17.75% |
+| p2 | 1,278,227 | 873,029 | 405,198 | 31.70% |
+| p3 | 1,250,276 | 845,078 | 405,198 | 32.41% |
+| p4 | 1,257,175 | 851,977 | 405,198 | 32.23% |
+| 總和 | 3,848,268 | 2,621,562 | 1,226,706 | 31.88% |
+
+其中 **583,260 拍**來自 x/y 成對讀取，**643,446 拍**來自 cache 命中。公開 Frame golden 全部通過；數據為本機 Icarus＋FP32/DW 行為模型結果。完整計數範圍、hit/miss 與來源見 [cache 報告第 6 節](optimize_screen_cache.md#6-收益要分開計算)，省拍程式碼導讀見 [第 9 節](optimize_screen_cache.md#9-哪些程式碼讓-cache-減少-cycles)。
 
 **目前有不少可以縮短的 state 流程，其中最明顯的是 SRAM 讀取。** 不過要看「每筆資料花幾拍」，單純減少 state 名稱不會自動變快。
 
@@ -129,6 +141,8 @@ p2 有 25,484 個 vertex，預估再省 **101,936 cycles**。
 因此這些 state 有可合併空間，但要保留原本承擔的工作。
 
 **4. 再進一步：快取 screen 座標，並預取下一個三角形。**
+
+實作更新：screen-coordinate cache 已完成，容量可調，預設 65,536；hit 為 1 拍、miss 為 4 拍。查詢使用頂點編號到 slot 的表，替換使用精確 LRU，詳細容量實驗與瓶頸見 [optimize_screen_cache.md](optimize_screen_cache.md)。以下 16 格／50.4% 是早期離線探勘數據；預取尚未實作。
 
 目前相鄰 triangle 共用頂點時，仍會重新從 Vertex SRAM 讀取 x／y。
 
